@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import os
+import sys
 from unittest.mock import patch
 
 from hpc_jobs import render
@@ -30,6 +32,20 @@ class NativeHPCPlanning(unittest.TestCase):
             self.assertEqual(proof[proof.index("--fabric-gateway") + 1], "http://127.0.0.1:18080")
             warmup = value["measure"][0]["argv"]
             self.assertEqual(warmup[warmup.index("--fabric-gateway") + 1], "http://127.0.0.1:18080")
+
+    def test_build_cache_target_is_also_used_for_proof_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / 'config.json'
+            config.write_text(json.dumps(self.config(root)))
+            repo = Path(__file__).resolve().parents[1]
+            result = subprocess.run([sys.executable, 'scripts/hpc_run.py', '--config', str(config), '--phase', 'gate'],
+                                    cwd=repo, env=dict(os.environ, CARGO_TARGET_DIR='/outside/sp1-cache'),
+                                    text=True, capture_output=True, check=True)
+            value = json.loads(result.stdout)
+            self.assertEqual(value['prepare'][0]['argv'][0], '/outside/sp1-cache/release/e3_epoch_gate')
+            proof = next(s['argv'] for s in value['measure'] if s['argv'][0].endswith('e3_epoch_gate'))
+            self.assertEqual(proof[0], '/outside/sp1-cache/release/e3_epoch_gate')
 
     def test_e1_preparation_creates_only_ab_snapshots(self):
         c = self.config(Path("/external/tools"))

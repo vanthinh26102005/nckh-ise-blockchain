@@ -16,7 +16,7 @@ from e4_plan import PHASES, generate_rows
 from e4_preflight import mode_order, validate_preflight
 
 REPO = Path(__file__).resolve().parents[1]
-BIN = 'crates/sp1-e2e/target/release/'
+BIN = str(Path(os.environ.get('CARGO_TARGET_DIR', 'crates/sp1-e2e/target')) / 'release') + '/'
 
 
 def step(argv, stdout=None):
