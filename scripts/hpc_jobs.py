@@ -32,8 +32,10 @@ def render(config, phase, output_root, revision):
             raise ValueError(f'invalid Slurm token: {field}')
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', config['qos']):
         raise ValueError('invalid Slurm token: qos')
-    if config['container_runtime'] != 'docker':
-        raise ValueError('current Fabric topology requires Docker; no assumed runtime adapter')
+    if config['container_runtime'] not in ('docker', 'native'):
+        raise ValueError('container_runtime must be docker or native')
+    if config['container_runtime'] == 'native' and (phase not in ('gate', 'prepare', 'preflight') or config.get('commands', {}).get(phase) is not None):
+        raise ValueError('native adapter supports built-in E1 gate/prepare/preflight only')
     if config.get('concurrency', 1) != 1:
         raise ValueError('fixed topology ports/names require one job at a time per compute host')
     budget = time_seconds(config['time'])
@@ -94,7 +96,7 @@ def render(config, phase, output_root, revision):
               'export EUDR_RUN_ROOT="$RUN_ROOT" EUDR_OUTPUT="$RUN_ROOT/output"',
               'cd "$RUN_ROOT/workspace"',
               'trap \'printf "%s\\n" "Collect and review outputs before cleanup: $RUN_ROOT"\' EXIT']
-    if phase != 'e1':
+    if phase != 'e1' and config['container_runtime'] == 'docker':
         header += ['command -v docker >/dev/null', 'docker info >/dev/null',
                    'test -z "$(docker ps -aq --filter name=^e2-)" || { echo "existing Fabric topology must be reviewed/collected first" >&2; exit 2; }']
         if builtin:

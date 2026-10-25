@@ -192,7 +192,7 @@ fn main() -> Result<()> {
 
 #[cfg(feature = "cuda")]
 fn run_cuda(cli: &Cli) -> Result<()> {
-    run(cli, ProverClient::builder().cuda().build())
+    sp1_e2e::cuda_runtime::with_cuda_runtime(|| run(cli, ProverClient::builder().cuda().build()))
 }
 
 #[cfg(not(feature = "cuda"))]

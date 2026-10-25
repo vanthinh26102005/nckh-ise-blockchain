@@ -8,6 +8,7 @@ import copy
 import importlib.util
 import json
 import random
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -47,6 +48,49 @@ def preflight_fixture():
 
 
 class TestPreflight(unittest.TestCase):
+    def test_preflight_keeps_public_measurements_without_copying_private_fixture(self):
+        record = preflight_fixture()
+        metrics = {"leafCompressedProofMs": [8.25, 11.75], "aggregateGroth16ProofMs": 20.5,
+                   "setupMs": 3.25, "registryAndWorkloadMs": 1.5, "witnessMs": [0.5, 0.75],
+                   "leafSerializedProofBytes": [1000, 1100], "aggregateProofBytes": 356,
+                   "aggregateCompressedProofMs": None, "groth16WrappingMs": None,
+                   "peakRssBytes": None, "phaseBoundary": "prove plus verify; wrapping unavailable",
+                   "leafProofPhases": [{"preparationMs": 1.0, "sdkProveMs": 6.0, "verifyAndPublicValuesMs": 1.25}],
+                   "aggregateProofPhases": {"preparationMs": 2.0, "sdkProveMs": 17.0, "verifyAndPublicValuesMs": 1.5}}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / "e3_epoch_gate"
+            binary.touch()
+            manifest = root / "policy.json"
+            manifest.write_text(json.dumps({"protocolVersion": 2, "acceptedPolicies": [PAIR]}))
+            def run(command, **kwargs):
+                if command[0] == str(binary.resolve()):
+                    events = int(command[command.index("--events-per-leaf") + 1])
+                    sample = next(row for row in record["samples"] if row["events"] == events)
+                    fixture = {**sample, **metrics, "protocolVersion": 2,
+                               "verificationKind": "sp1-groth16", "sourceRevision": "a" * 40,
+                               "proof": "private-test-proof", "witness": "private-test-witness"}
+                    Path(command[command.index("--out") + 1]).write_text(json.dumps(fixture))
+                    return e4_preflight.subprocess.CompletedProcess(command, 0)
+                fixture = json.loads(Path(kwargs["env"]["E3_FIXTURE"]).read_text())
+                return e4_preflight.subprocess.CompletedProcess(command, 0, json.dumps(fixture["receipt"]))
+            argv = ["e4_preflight", "--binary", str(binary), "--raw-dir", str(root / "private"),
+                    "--out", str(root / "preflight.json"), "--epoch-base", "10",
+                    "--git-commit", "a" * 40, "--policy-manifest", str(manifest)]
+            with patch.object(sys, "argv", argv), \
+                 patch.object(e4_preflight, "verify_topology", return_value={}), \
+                 patch.object(e4_preflight, "hardware_metadata", return_value=record["hardware"]), \
+                 patch.object(e4_preflight.subprocess, "run", side_effect=run):
+                e4_preflight.main()
+            output = json.loads((root / "preflight.json").read_text())
+            self.assertEqual(len(output["samples"]), 20)
+            for sample in output["samples"]:
+                self.assertEqual(sample.get("measurement"), metrics)
+                self.assertEqual(sample["leaf_ms"], 10.0)
+                self.assertEqual(sample["aggregate_ms"], 20.5)
+            self.assertNotIn("private-test-proof", json.dumps(output))
+            self.assertNotIn("private-test-witness", json.dumps(output))
+
     def test_cpu_gpu_requires_five_matching_repetitions_and_receipts(self):
         record = preflight_fixture()
         e4_preflight.validate_preflight(record)

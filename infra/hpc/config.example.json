@@ -8,6 +8,8 @@
   "memory_gib": null,
   "cpus": null,
   "container_runtime": "docker",
+  "native_tools": null,
+  "prepare_scope": "all",
   "concurrency": 1,
   "prover": "cuda",
   "anvil_image": null,

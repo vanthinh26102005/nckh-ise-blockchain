@@ -1,5 +1,8 @@
 pub mod http;
 pub mod aggregation_archive;
+pub mod proof_timing;
+#[cfg(feature = "cuda")]
+pub mod cuda_runtime;
 
 pub fn source_revision() -> String { env!("EUDR_SOURCE_REVISION").to_string() }
 pub fn compute_host() -> Result<String,String> {
@@ -210,21 +213,31 @@ pub fn prove_policy_compressed_with<P: Prover>(
     key: &P::ProvingKey,
     input: &PolicyInput,
 ) -> Result<SP1ProofWithPublicValues, String> {
+    prove_policy_compressed_measured_with(client, key, input).map(|(proof, _)| proof)
+}
+
+pub fn prove_policy_compressed_measured_with<P: Prover>(
+    client: &P,
+    key: &P::ProvingKey,
+    input: &PolicyInput,
+) -> Result<(SP1ProofWithPublicValues, proof_timing::ProofTiming), String> {
+    let preparation_started = std::time::Instant::now();
     let expected = evaluate(input).map_err(policy_error)?;
     let mut stdin = SP1Stdin::new();
     stdin.write(&input.encode().map_err(policy_error)?);
-    let proof = client
+    proof_timing::timed_proof(preparation_started, || client
         .prove(key, stdin)
         .compressed()
         .run()
-        .map_err(|error| format!("SP1 compressed leaf proving failed: {error}"))?;
+        .map_err(|error| format!("SP1 compressed leaf proving failed: {error}")), |proof| {
     client
         .verify(&proof, key.verifying_key(), None)
         .map_err(|error| format!("SP1 compressed leaf verification failed: {error}"))?;
     if proof.public_values.as_slice() != expected.abi_encode() {
         return Err("compressed leaf public values disagree with policy evaluation".to_string());
     }
-    Ok(proof)
+    Ok(())
+    })
 }
 
 pub fn prove_epoch_with<P: Prover>(
@@ -234,6 +247,15 @@ pub fn prove_epoch_with<P: Prover>(
     children: Vec<SP1ProofWithPublicValues>,
 ) -> Result<SP1ProofWithPublicValues, String> {
     prove_epoch_node(client, epoch_key, leaf_key, children.into_iter().map(|p| (false,p)).collect(), false)
+}
+
+pub fn prove_epoch_measured_with<P: Prover>(
+    client: &P,
+    epoch_key: &P::ProvingKey,
+    leaf_key: &P::ProvingKey,
+    children: Vec<SP1ProofWithPublicValues>,
+) -> Result<(SP1ProofWithPublicValues, proof_timing::ProofTiming), String> {
+    prove_epoch_node_measured(client, epoch_key, leaf_key, children.into_iter().map(|p| (false,p)).collect(), false)
 }
 
 /// Recursively reduce arbitrary ordered leaf proofs with fan-in at most eight.
@@ -272,6 +294,17 @@ fn prove_epoch_node<P: Prover>(
     children: Vec<(bool, SP1ProofWithPublicValues)>,
     compressed: bool,
 ) -> Result<SP1ProofWithPublicValues, String> {
+    prove_epoch_node_measured(client, epoch_key, leaf_key, children, compressed).map(|(proof, _)| proof)
+}
+
+fn prove_epoch_node_measured<P: Prover>(
+    client: &P,
+    epoch_key: &P::ProvingKey,
+    leaf_key: &P::ProvingKey,
+    children: Vec<(bool, SP1ProofWithPublicValues)>,
+    compressed: bool,
+) -> Result<(SP1ProofWithPublicValues, proof_timing::ProofTiming), String> {
+    let preparation_started = std::time::Instant::now();
     use eudr_policy::epoch::{EpochChild, LEAF_PUBLIC_BYTES};
     let mut public_children = Vec::with_capacity(children.len());
     for (aggregate, proof) in &children {
@@ -301,19 +334,20 @@ fn prove_epoch_node<P: Prover>(
         };
         stdin.write_proof(*compressed, vk.vk.clone());
     }
-    let proof = if compressed {
+    proof_timing::timed_proof(preparation_started, || if compressed {
         client.prove(epoch_key, stdin).compressed().run()
     } else {
         client.prove(epoch_key, stdin).groth16().run()
     }
-    .map_err(|error| format!("SP1 epoch proving failed: {error}"))?;
+    .map_err(|error| format!("SP1 epoch proving failed: {error}")), |proof| {
     client
         .verify(&proof, epoch_key.verifying_key(), None)
         .map_err(|error| format!("SP1 epoch local verification failed: {error}"))?;
     if proof.public_values.as_slice() != expected.abi_encode() {
         return Err("epoch proof public values disagree with authenticated leaves".to_string());
     }
-    Ok(proof)
+    Ok(())
+    })
 }
 
 pub fn prove_with<P: Prover>(

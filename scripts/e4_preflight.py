@@ -22,6 +22,12 @@ FABRIC_CONTAINERS = (
 
 
 def verify_topology(fabric_gateway, anvil_rpc):
+    runtime = os.environ.get('EUDR_TOPOLOGY_RUNTIME', 'docker')
+    if runtime == 'native':
+        from native_topology import verify_native_topology
+        return verify_native_topology(os.environ['EUDR_NATIVE_TOPOLOGY'], fabric_gateway, anvil_rpc)
+    if runtime != 'docker':
+        raise ValueError('unsupported topology runtime')
     inspected = json.loads(subprocess.run(["docker", "inspect", *FABRIC_CONTAINERS],
                                           text=True, capture_output=True, check=True).stdout)
     if len(inspected) != len(FABRIC_CONTAINERS):
@@ -272,6 +278,12 @@ def main():
                                 "leaf_ms": sum(fixture["leafCompressedProofMs"]) / 2,
                                 "aggregate_ms": fixture["aggregateGroth16ProofMs"], "receipt": receipt,
                                 "fixture_sha256": hashlib.sha256(fixture_path.read_bytes()).hexdigest(),
+                                "measurement": {key: fixture.get(key) for key in (
+                                    "leafCompressedProofMs", "aggregateGroth16ProofMs", "setupMs",
+                                    "registryAndWorkloadMs", "witnessMs", "leafSerializedProofBytes",
+                                    "aggregateProofBytes", "aggregateCompressedProofMs",
+                                    "groth16WrappingMs", "peakRssBytes", "phaseBoundary",
+                                    "leafProofPhases", "aggregateProofPhases")},
                                 **{key: fixture.get(key) for key in ("workloadDigest", "leafVKeyDigest", "aggregateVKeyDigest", "oldNullifierRoot", "newNullifierRoot", "certificateRoot", "polygonCommitment")}})
                 receipts[f"{prover}-{events}-rep{repetition}"] = receipt["transactionHash"]
         for prover in ("cpu", "cuda"):

@@ -124,6 +124,16 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	server, err := nativeServer(chaincode)
+	if err != nil {
+		panic(err)
+	}
+	if server != nil {
+		if err := server.Start(); err != nil {
+			panic(err)
+		}
+		return
+	}
 	if err := chaincode.Start(); err != nil {
 		panic(err)
 	}

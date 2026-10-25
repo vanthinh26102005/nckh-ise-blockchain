@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reviewable phase plans; execute only inside the private workspace of a Slurm job."""
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -29,7 +30,14 @@ def validate_inputs(c, phase, revision):
         'e2': ('gate', 'pilot_report'), 'e3': ('gate', 'policy_manifest'),
         'e4': ('gate', 'policy_manifest', 'preflight'),
     }[phase]
-    if phase != 'e1' and (not isinstance(c.get('anvil_image'), str)
+    native = c.get('container_runtime') == 'native'
+    if native:
+        if phase not in ('gate', 'prepare', 'preflight'):
+            raise ValueError('native adapter supports E1 gate/prepare/preflight only')
+        tools = c.get('native_tools')
+        if not isinstance(tools, str) or not Path(tools).is_absolute() or not Path(tools).is_dir():
+            raise ValueError('native_tools must be an existing absolute prepared tools directory')
+    if not native and phase != 'e1' and (not isinstance(c.get('anvil_image'), str)
                           or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:@/-]+', c['anvil_image'])):
         raise ValueError('anvil_image must be an explicit prepared Docker image reference')
     if phase in ('preflight', 'e2-pilot', 'e2', 'e3', 'e4') and c.get('prover') != 'cuda':
@@ -87,6 +95,8 @@ def plan(c, phase, out, revision):
     prover = c['prover']
     setup, prepare, measure = [], [], []
     policy = c.get('policy_manifest')
+    native = c.get('container_runtime') == 'native'
+    gateway_args = ['--fabric-gateway', 'http://127.0.0.1:18080'] if native else []
     epoch = c.get('epoch_base')
     if type(epoch) is not int or not 1 <= epoch < 2**32:
         raise ValueError('epoch_base must be a reviewed positive uint32')
@@ -114,13 +124,16 @@ def plan(c, phase, out, revision):
         policy = str(out / 'gate-policy.json')
         prepare = [step([gate, '--prepare-only', '--prover', prover, '--epoch-id', epoch,
                          '--events-per-leaf', 8, '--out', policy])]
-        measure = [step([gate, '--prover', prover, '--epoch-id', epoch, '--events-per-leaf', 8,
+        measure = [step([gate, *gateway_args, '--prover', prover, '--epoch-id', epoch, '--events-per-leaf', 8,
                          '--out', out / 'gate-proof.json']),
                    step(['node', 'contracts/test/anvil_e3_smoke.mjs'], out / 'gate-receipt.json'),
                    step(['python3', 'scripts/e3_gate_manifest.py', '--fixture', out / 'gate-proof.json',
                          '--receipt', out / 'gate-receipt.json', '--git-commit', revision,
                          '--out', out / 'gate-manifest.json'])]
     elif phase == 'prepare':
+        scope = c.get('prepare_scope', 'all')
+        if scope not in ('e1', 'all'):
+            raise ValueError('prepare_scope must be e1 or all')
         # Prepare every snapshot before measurement. One catalog is retained for A/B and E4 shards.
         snapshots = [policy]
         for events in (8, 64):
@@ -128,9 +141,11 @@ def plan(c, phase, out, revision):
             prepare.append(step([gate, '--prepare-only', '--prover', prover,
                                  '--epoch-id', epoch + (events == 64), '--events-per-leaf', events, '--out', dest]))
             snapshots.append(dest)
-        workloads = [dict(seed=s, np=125, shipment=64, epoch_s=60, epochs=60) for s in range(30)]
-        workloads += [dict(seed=r['seed'], np=r['np'], shipment=r['shipment'], epoch_s=r['epoch_s'], epochs=4)
-                      for r in generate_rows(PHASES)]
+        workloads = []
+        if scope == 'all':
+            workloads = [dict(seed=s, np=125, shipment=64, epoch_s=60, epochs=60) for s in range(30)]
+            workloads += [dict(seed=r['seed'], np=r['np'], shipment=r['shipment'], epoch_s=r['epoch_s'], epochs=4)
+                          for r in generate_rows(PHASES)]
         for index, axes in enumerate(workloads):
             dest = out / f'workload-{index}-policy.json'
             args = [cell, '--prover', prover, '--prepare-policy-manifest', dest]
@@ -139,14 +154,16 @@ def plan(c, phase, out, revision):
             prepare.append(step(args))
             snapshots.append(dest)
         policy = str(out / 'catalog.json')
-        prepare += [step(['python3', 'scripts/policy_manifest.py', '--out', policy, *snapshots]),
-                    step(['python3', 'scripts/e4_plan.py', '--phase', 'all', '--out', out / 'e4-plan.csv',
+        prepare.append(step(['python3', 'scripts/policy_manifest.py', '--out', policy, *snapshots]))
+        if scope == 'all':
+            prepare += [step(['python3', 'scripts/e4_plan.py', '--phase', 'all', '--out', out / 'e4-plan.csv',
                           '--summary-out', out / 'e4-plan-summary.json']),
                     step(['python3', 'scripts/e3_plan.py', '--out', out / 'e3-plan.csv'])]
     elif phase == 'preflight':
         measure = [step(['python3', 'scripts/e4_preflight.py', '--binary', gate, '--raw-dir', out / 'ab-raw',
                          '--out', out / 'ab-preflight.json', '--epoch-base', epoch, '--git-commit', revision,
-                         '--policy-manifest', policy])]
+                         '--policy-manifest', policy, *gateway_args,
+                         *(['--anvil-rpc', 'http://127.0.0.1:18545'] if native else [])])]
     elif phase in ('e2-pilot', 'e2'):
         binary = BIN + 'e2_real_benchmark'
         policy = str(out / 'e2-policy.json')  # Never merge away E2 runId/workloadSeeds.
@@ -183,7 +200,7 @@ def plan(c, phase, out, revision):
     else:
         raise ValueError('unknown HPC phase')
     if phase != 'prepare':
-        measure.insert(0, step(['python3', 'scripts/e3_local_warmup.py', '--out', out / 'fabric-warmup.json']))
+        measure.insert(0, step(['python3', 'scripts/e3_local_warmup.py', '--out', out / 'fabric-warmup.json', *gateway_args]))
     return dict(setup=setup, prepare=prepare, measure=measure, policy_manifest=policy, stack=phase != 'prepare')
 
 
@@ -224,13 +241,20 @@ def main():
         json.dump(value, stream, indent=2)
     env = dict(os.environ, SOURCE_REVISION=revision)
     success = False
+    native = c.get('container_runtime') == 'native'
+    owned = ExitStack()
     try:
         for command in value['setup'] + value['prepare']:
             run_step(command, env)
         if value['stack']:
-            env.update(POLICY_MANIFEST=value['policy_manifest'], ANVIL_IMAGE=c['anvil_image'])
-            run_step(step(['docker', 'image', 'inspect', c['anvil_image']], out / 'anvil-image.json'), env)
-            run_step(step(['bash', 'scripts/e2_stack.sh', 'up']), env)
+            env['POLICY_MANIFEST'] = value['policy_manifest']
+            if native:
+                from native_topology import running_stack
+                env.update(owned.enter_context(running_stack(REPO, runtime, Path(c['native_tools']).resolve(), revision)))
+            else:
+                env['ANVIL_IMAGE'] = c['anvil_image']
+                run_step(step(['docker', 'image', 'inspect', c['anvil_image']], out / 'anvil-image.json'), env)
+                run_step(step(['bash', 'scripts/e2_stack.sh', 'up']), env)
         if a.phase == 'gate':
             env['E3_FIXTURE'] = str(out / 'gate-proof.json')
         if a.phase == 'e3':
@@ -248,7 +272,8 @@ def main():
         success = True
     finally:
         # Keep failed/uncollected ledgers for recovery. Remove only a successfully collected owned stack.
-        if success and value['stack']:
+        owned.close()
+        if success and value['stack'] and not native:
             run_step(step(['bash', 'scripts/e2_stack.sh', 'down']), env)
         with (out / 'job-result.json').open('x') as stream:
             json.dump(dict(phase=a.phase, sourceRevision=revision, computeHost=socket.gethostname(),
