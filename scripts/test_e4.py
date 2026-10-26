@@ -29,7 +29,7 @@ e4_run = _load("e4_run")
 e4_analyze = _load("e4_analyze")
 e4_merge = _load("e4_merge")
 e4_preflight = _load("e4_preflight")
-from policy_test_fixtures import receipt
+from policy_test_fixtures import receipt, native_evidence
 
 
 PAIR = {"certificateRoot": "0x" + "11" * 32, "polygonCommitment": "0x" + "22" * 32}
@@ -281,6 +281,15 @@ class TestFormalCoverage(unittest.TestCase):
         string_plan = [{key: str(value) for key, value in row.items()} for row in plan]
         errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan)
         self.assertEqual(errors, [])
+        preflight['topologyEvidence'] = native_evidence()
+        for record in records:
+            record['topologyEvidence'] = native_evidence()
+        errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan)
+        self.assertEqual(errors, [])
+        records[0]['topologyEvidence']['fabricProcesses'].pop('peer2')
+        errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan)
+        self.assertTrue(any('native' in error for error in errors))
+        records[0]['topologyEvidence'] = native_evidence()
         records[0]["sourceRevision"]="c"*40
         errors,_=e4_analyze.validate(records,manifest,e4_analyze.aggregate_cells(records),True,True,string_plan)
         self.assertTrue(any("provenance differs" in error for error in errors))

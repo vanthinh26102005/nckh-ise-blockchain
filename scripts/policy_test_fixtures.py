@@ -32,3 +32,19 @@ def receipt(kind="EpochAggregated", index=0, event_count=16, lot_count=2, namesp
     result["anchorEvent"] = {"name": kind, "address": anchor, "transactionHash": result["transactionHash"],
                              "blockHash": word(200000 + index), "args": args}
     return result
+
+
+def native_evidence():
+    import copy
+    definition = dict(sequence=1, version='1.0', endorsement_plugin='escc', validation_plugin='vscc',
+        validation_parameter='CiwSDBIKCAISAggAEgIIARoNEgsKB09yZzFNU1AQAxoNEgsKB09yZzJNU1AQAw==',
+        approvals={'Org1MSP': True, 'Org2MSP': True})
+    ledger = dict(height=5, currentBlockHash='current', previousBlockHash='previous')
+    return dict(runtime='native', computeHost='fixture', sourceRevision='b' * 40, jobId='123',
+        channelBlockSHA256='c' * 64, anvilChainId='0x7a69', anvilClientVersion='anvil/v1.8.6',
+        committedDefinitions=[copy.deepcopy(definition), copy.deepcopy(definition)],
+        ledgerInfo=[copy.deepcopy(ledger), copy.deepcopy(ledger)],
+        fabricProcesses={name: dict(pid=i + 100, startTicks=42, uid=1000,
+            executable='/prepared/' + name, executableSHA256='d' * 64)
+            for i, name in enumerate(('orderer1', 'orderer2', 'orderer3', 'peer1', 'peer2',
+                                      'chaincode1', 'chaincode2', 'gateway', 'anvil'))})

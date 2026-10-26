@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from e3_run import MODES, mode_order
-from e4_preflight import validate_receipt, validate_receipt_chain
+from e4_preflight import validate_receipt, validate_receipt_chain, validate_topology_record
 
 
 def percentile(values, fraction):
@@ -111,8 +111,17 @@ def analyze(records, allow_partial=False):
                 raise ValueError("E3 policy-v2 requires trusted registry manifest")
             registry_manifests.add(record["registry_manifest_sha256"])
             hardware.add(json.dumps(record.get("hardware"), sort_keys=True))
-            if any(not record.get("software", {}).get(key) for key in ("sp1_version", "fabric_images", "anvil_version")):
-                raise ValueError("E3 requires SP1/Fabric images/Anvil version provenance")
+            software = record.get('software', {})
+            topology = record.get('topologyEvidence', {})
+            if topology:
+                validate_topology_record(topology, record.get('git_commit'), record.get('hardware', {}).get('hostname'))
+            if topology.get('runtime') == 'native':
+                if software.get('fabric_processes') != topology['fabricProcesses']:
+                    raise ValueError('E3 native process provenance differs from the observed topology')
+            elif not software.get('fabric_images'):
+                raise ValueError('E3 requires Fabric image or native process provenance')
+            if any(not software.get(key) for key in ('sp1_version', 'anvil_version')):
+                raise ValueError('E3 requires SP1/Anvil version provenance')
             if record.get("mode_order") != list(mode_order(seed)) and record.get("mode_order") != mode_order(seed):
                 raise ValueError("E3 requires seeded counterbalanced mode order")
             if record.get("mode_order_index") != mode_order(seed).index(mode):

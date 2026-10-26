@@ -21,6 +21,50 @@ FABRIC_CONTAINERS = (
 )
 
 
+def validate_topology_record(topology, revision, host):
+    """Validate a collected snapshot; live ownership is checked by verify_topology."""
+    if topology.get('anvilChainId') != '0x7a69' or not topology.get('anvilClientVersion'):
+        raise ValueError('observed Anvil chain 31337 and client provenance are required')
+    runtime = topology.get('runtime', 'docker')
+    if runtime == 'docker':
+        containers = topology.get('fabricContainers', {})
+        if (set(containers) != set(FABRIC_CONTAINERS)
+                or any(not item.get('id') or not item.get('image') for item in containers.values())):
+            raise ValueError('observed 2 peer / 3 Raft container/image provenance is required')
+        return
+    if runtime != 'native':
+        raise ValueError('unsupported topology runtime')
+    if (not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{40}', revision)
+            or not isinstance(host, str) or not host
+            or topology.get('sourceRevision') != revision or topology.get('computeHost') != host
+            or not isinstance(topology.get('jobId'), str) or not re.fullmatch(r'[1-9][0-9]*', topology['jobId'])
+            or not re.fullmatch(r'[0-9a-f]{64}', topology.get('channelBlockSHA256', ''))):
+        raise ValueError('native topology source/host/allocation/channel provenance differs')
+    processes = topology.get('fabricProcesses', {})
+    if set(processes) != {'orderer1', 'orderer2', 'orderer3', 'peer1', 'peer2',
+                         'chaincode1', 'chaincode2', 'gateway', 'anvil'}:
+        raise ValueError('native topology is missing Fabric/Gateway/Anvil processes')
+    for item in processes.values():
+        if (any(type(item.get(k)) is not int or item[k] <= 0 for k in ('pid', 'startTicks'))
+                or type(item.get('uid')) is not int or item['uid'] < 0
+                or not isinstance(item.get('executable'), str) or not Path(item['executable']).is_absolute()
+                or not re.fullmatch(r'[0-9a-f]{64}', item.get('executableSHA256', ''))):
+            raise ValueError('native process identity/binary provenance is missing')
+    if len({p['uid'] for p in processes.values()}) != 1 or len({p['pid'] for p in processes.values()}) != 9:
+        raise ValueError('native processes need distinct PIDs and one allocation owner')
+    definitions = topology.get('committedDefinitions', [])
+    if (len(definitions) != 2 or definitions[0] != definitions[1]
+            or definitions[0].get('sequence') != 1 or definitions[0].get('version') != '1.0'
+            or definitions[0].get('endorsement_plugin') != 'escc' or definitions[0].get('validation_plugin') != 'vscc'
+            or definitions[0].get('validation_parameter') != 'CiwSDBIKCAISAggAEgIIARoNEgsKB09yZzFNU1AQAxoNEgsKB09yZzJNU1AQAw=='
+            or definitions[0].get('approvals') != {'Org1MSP': True, 'Org2MSP': True}):
+        raise ValueError('native peers must agree on the two-org AND endorsement definition')
+    ledgers = topology.get('ledgerInfo', [])
+    if (len(ledgers) != 2 or ledgers[0] != ledgers[1] or type(ledgers[0].get('height')) is not int
+            or ledgers[0]['height'] < 5 or not ledgers[0].get('currentBlockHash') or not ledgers[0].get('previousBlockHash')):
+        raise ValueError('native peers must agree on committed ledger state')
+
+
 def verify_topology(fabric_gateway, anvil_rpc):
     runtime = os.environ.get('EUDR_TOPOLOGY_RUNTIME', 'docker')
     if runtime == 'native':

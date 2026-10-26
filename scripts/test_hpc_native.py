@@ -1,4 +1,4 @@
-"""Native E1 planning must preserve formal inputs without assuming Docker."""
+"""Native planning must preserve formal inputs without assuming Docker."""
 import json
 from pathlib import Path
 import subprocess
@@ -7,9 +7,12 @@ import unittest
 import os
 import sys
 from unittest.mock import patch
+from contextlib import ExitStack
 
 from hpc_jobs import render
 from hpc_run import plan, validate_inputs
+from policy_test_fixtures import native_evidence
+import copy
 
 
 class NativeHPCPlanning(unittest.TestCase):
@@ -64,18 +67,247 @@ class NativeHPCPlanning(unittest.TestCase):
         self.assertEqual(command[:2], ["python3", "scripts/e4_preflight.py"])
         self.assertEqual(command[command.index("--anvil-rpc") + 1], "http://127.0.0.1:18545")
 
-    def test_native_inputs_fail_closed_for_unimplemented_campaigns_and_missing_tools(self):
+    def test_native_inputs_still_require_tools_and_matching_gate_for_e2(self):
         with tempfile.TemporaryDirectory() as tmp:
             c = self.config(Path(tmp))
-            for phase in ("e2-pilot", "e2", "e3", "e4"):
-                with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "native.*E1"):
+            for phase in ("e2-pilot", "e2"):
+                with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, 'requires an existing absolute gate'):
                     validate_inputs(c, phase, "a" * 40)
             c["native_tools"] = "relative/tools"
             with self.assertRaisesRegex(ValueError, "native_tools"):
                 validate_inputs(c, "gate", "a" * 40)
 
+    def test_native_e3_e4_reach_matching_gate_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c = self.config(Path(tmp))
+            for phase in ('e3', 'e4'):
+                with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, 'requires an existing absolute gate'):
+                    validate_inputs(c, phase, 'a' * 40)
+
+    def test_native_e3_e4_plans_use_the_owned_gateway_and_anchor(self):
+        c = self.config(Path('/external/tools'))
+        c.update(gate='/external/gate.json', policy_manifest='/external/catalog.json',
+                 preflight='/external/preflight.json', e3_seed=0, e3_mode='proposed',
+                 e4_phase='screening', e4_plan_index=0)
+        for phase in ('e3', 'e4'):
+            value = plan(c, phase, Path('/external/output'), 'a' * 40)
+            run = value['measure'][-1]['argv']
+            with self.subTest(phase=phase):
+                self.assertEqual(run[run.index('--fabric-gateway') + 1], 'http://127.0.0.1:18080')
+                self.assertEqual(run[run.index('--anchor-server') + 1], 'http://127.0.0.1:18546')
+        run = plan(c, 'e3', Path('/external/output'), 'a' * 40)['measure'][-1]['argv']
+        self.assertEqual(run[run.index('--anvil-rpc') + 1], 'http://127.0.0.1:18545')
+
+    def test_native_e2_plan_binds_preflight_and_binary_to_the_owned_services(self):
+        c = self.config(Path('/external/tools'))
+        for phase in ('e2-pilot', 'e2'):
+            value = plan(c, phase, Path('/external/output'), 'b' * 40)
+            preflight, run = value['measure'][1]['argv'], value['measure'][2]['argv']
+            for command in (preflight, run):
+                self.assertEqual(command[command.index('--fabric-gateway') + 1], 'http://127.0.0.1:18080')
+                self.assertEqual(command[command.index('--anchor-server') + 1], 'http://127.0.0.1:18546')
+            self.assertEqual(preflight[preflight.index('--anvil-rpc') + 1], 'http://127.0.0.1:18545')
+            self.assertEqual(run[run.index('--duration-min') + 1], '1' if phase == 'e2-pilot' else '60')
+            self.assertEqual(run[run.index('--seeds') + 1], '1' if phase == 'e2-pilot' else '30')
+            self.assertEqual('--accelerated' in run, phase == 'e2-pilot')
+
+    def test_native_campaign_scripts_keep_gate_catalog_and_pilot_checks(self):
+        import hashlib
+        from test_e4 import preflight_fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            c = self.config(root)
+            gate = dict(protocolVersion=2, gitCommit='b' * 40, status='passed',
+                verificationKind='sp1-groth16', anvilReceiptStatus=1, registry='0x' + '11' * 20,
+                tamperedChildRejected=True, tamperedAggregateProofRejected=True, tamperedAggregateValuesRejected=True,
+                policyProgramVKeyDigest='leaf', aggregateProgramVKeyDigest='aggregate', aggregateProgramVKey='program')
+            policy = dict(protocolVersion=2, leafVKeyDigest='leaf', aggregateVKeyDigest='aggregate', aggregateProgramVKey='program')
+            preflight = preflight_fixture()
+            preflight.update(gitCommit='b' * 40, computeHost='h200node01',
+                registry_manifest_sha256=hashlib.sha256(json.dumps(policy).encode()).hexdigest())
+            pilot = dict(protocolVersion=2, run=dict(sourceRevision='b' * 40, computeHost='h200node01',
+                prover='cuda', sourceDirty=False, mode='accelerated-pilot', durationMin=1, seeds=1, lambdaEventsPerMin=480),
+                aggregate=dict(anchoredLots=1))
+            for name, record in (('gate', gate), ('policy_manifest', policy), ('preflight', preflight), ('pilot_report', pilot)):
+                path = root / (name + '.json')
+                path.write_text(json.dumps(record))
+                c[name] = str(path)
+            c.update(time='40:00:00', pilot_reviewed=True, e3_seed=0, e3_mode='proposed',
+                     e4_phase='screening', e4_plan_index=0)
+            for phase in ('e2-pilot', 'e2', 'e3', 'e4'):
+                with self.subTest(phase=phase):
+                    script = render(c, phase, root / 'runs', 'b' * 40)
+                    checked = subprocess.run(['bash', '-n'], input=script, text=True, capture_output=True)
+                    self.assertEqual(checked.returncode, 0, checked.stderr)
+            gate['tamperedChildRejected'] = False
+            Path(c['gate']).write_text(json.dumps(gate))
+            for phase in ('e2-pilot', 'e2', 'e3', 'e4'):
+                with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, 'tamper gate'):
+                    render(c, phase, root / 'runs', 'b' * 40)
+
+
+
+class NativeCampaignEvidence(unittest.TestCase):
+    def test_e4_records_current_allocation_instead_of_preflight_process_ids(self):
+        import csv
+        import hashlib
+        import e4_plan
+        import e4_run
+        from test_e4 import preflight_fixture, PAIR
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as patches:
+            root = Path(tmp)
+            row = next(e4_plan.generate_rows(e4_plan.PHASES))
+            with (root / 'plan.csv').open('w') as stream:
+                writer = csv.DictWriter(stream, fieldnames=list(row))
+                writer.writeheader()
+                writer.writerow(row)
+            policy = dict(protocolVersion=2, acceptedPolicies=[PAIR], workloads=[dict(
+                **{k: row[k] for k in ('seed', 'np', 'shipment', 'epoch_s')}, epochs=4)])
+            (root / 'policy.json').write_text(json.dumps(policy))
+            gate = dict(protocolVersion=2, verificationKind='sp1-groth16', registry='0x' + '11' * 20,
+                        status='passed', anvilReceiptStatus=1, transactionHash='0x1', gitCommit='b' * 40)
+            (root / 'gate.json').write_text(json.dumps(gate))
+            preflight = preflight_fixture()
+            preflight.update(gitCommit='b' * 40, computeHost='fixture', topologyEvidence=native_evidence(),
+                registry_manifest_sha256=hashlib.sha256((root / 'policy.json').read_bytes()).hexdigest())
+            for key in ('leaf8_cpu_ms', 'leaf8_gpu_ms', 'leaf64_cpu_ms', 'leaf64_gpu_ms', 'aggregate2_cpu_ms', 'aggregate2_gpu_ms'):
+                preflight[key] = 1
+            (root / 'preflight.json').write_text(json.dumps(preflight))
+            (root / 'binary').touch()
+            current = native_evidence()
+            current['jobId'] = '124'
+            for process in current['fabricProcesses'].values():
+                process['pid'] += 1000
+            argv = ['e4_run', '--plan', str(root / 'plan.csv'), '--phase', 'screening', '--executor', 'real-e3',
+                    '--out', str(root / 'raw.jsonl'), '--manifest-out', str(root / 'manifest.json'),
+                    '--wall-time-s', '7200', '--prover', 'cuda', '--real-binary', str(root / 'binary'),
+                    '--e3-gate-manifest', str(root / 'gate.json'), '--preflight-ab', str(root / 'preflight.json'),
+                    '--policy-manifest', str(root / 'policy.json'), '--git-commit', 'b' * 40,
+                    '--fabric-gateway', 'http://127.0.0.1:18080', '--anchor-server', 'http://127.0.0.1:18546',
+                    '--anvil-rpc', 'http://127.0.0.1:18545']
+            patches.enter_context(patch.object(sys, 'argv', argv))
+            patches.enter_context(patch.object(e4_run.socket, 'gethostname', return_value='fixture'))
+            patches.enter_context(patch.object(e4_run, 'verify_topology', return_value=current, create=True))
+            patches.enter_context(patch.object(e4_run.RealE3Executor, 'run', return_value=dict(status='censored')))
+            patches.enter_context(patch.dict(os.environ))
+            e4_run.main()
+            result = json.loads((root / 'manifest.json').read_text())
+            self.assertEqual(result['topologyEvidence']['jobId'], '124')
+            raw = json.loads((root / 'raw.jsonl').read_text())
+            self.assertEqual(raw['topologyEvidence']['fabricProcesses']['peer1']['pid'], 1103)
+            self.assertEqual(result['software']['fabric_preflight_processes']['peer1']['pid'], 103)
+            self.assertEqual(result['e3_manifest_ref'], str(root / 'gate.json'))
+            self.assertEqual(result['preflight_ab']['topologyEvidence']['jobId'], '123')
+
+    def test_e2_analyzer_accepts_native_provenance_without_claiming_formal_completion(self):
+        import hashlib
+        from test_e2_real_analyze import complete_fixture
+        from e2_real_analyze import analyze_records
+        rows, manifest, raw = complete_fixture(seeds=1, lots_per_seed=1)
+        preflight = rows[0]['preflight']
+        preflight['topology'] = native_evidence()
+        rows[0]['preflightRecordSHA256'] = hashlib.sha256(json.dumps(preflight, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
+        result = analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                 expected_seeds=1, allow_partial=True)
+        self.assertFalse(result['formalComplete'])
+        preflight['topology']['fabricProcesses'].pop('peer2')
+        rows[0]['preflightRecordSHA256'] = hashlib.sha256(json.dumps(preflight, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
+        with self.assertRaises(ValueError):
+            analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                            expected_seeds=1, allow_partial=True)
+
+    def test_native_snapshot_validation_retains_process_and_endorsement_guards(self):
+        from e4_preflight import validate_topology_record
+        value = native_evidence()
+        validate_topology_record(value, 'b' * 40, 'fixture')
+        mutations = [lambda v: v['fabricProcesses'].pop('orderer3'),
+                     lambda v: v['fabricProcesses']['peer1'].update(executableSHA256=''),
+                     lambda v: v['fabricProcesses']['peer1'].update(uid=2000),
+                     lambda v: v['fabricProcesses']['peer1'].update(pid=100),
+                     lambda v: v.update(sourceRevision='a' * 40),
+                     lambda v: v.update(computeHost='another-host'),
+                     lambda v: v['committedDefinitions'][0]['approvals'].update(Org2MSP=False),
+                     lambda v: v['ledgerInfo'][1].update(height=6),
+                     lambda v: v.update(runtime='unknown')]
+        for mutation in mutations:
+            broken = copy.deepcopy(value)
+            mutation(broken)
+            with self.subTest(value=broken), self.assertRaises(ValueError):
+                validate_topology_record(broken, 'b' * 40, 'fixture')
+        value['sourceRevision'] = None
+        with self.assertRaises(ValueError):
+            validate_topology_record(value, None, 'fixture')
+
+    def test_native_e3_partial_evidence_is_readable_without_fabric_images(self):
+        from e3_analyze import analyze
+        from e4_preflight import mode_order
+        topology = native_evidence()
+        value = dict(protocolVersion=2, registry_manifest_sha256='a' * 64,
+            acceptedPolicies=[dict(certificateRoot='0x' + '11' * 32, polygonCommitment='0x' + '22' * 32)],
+            hardware=dict(hostname='fixture', cpu_model='fixture', cpu_logical=4, ram_bytes=64000,
+                          gpu_model_driver='fixture', cuda_toolkit='fixture', os='fixture'),
+            software=dict(sp1_version='fixture', fabric_processes=topology['fabricProcesses'], anvil_version='anvil/v1.8.6'),
+            topologyEvidence=topology,
+            ledgerIsolation=dict(protocolVersion=2, sourceRevision='b' * 40, computeHost='fixture',
+                freshLedger=True, seed=0, mode='fabric-only', order=0, namespace='e3-0-fabric-only', runtimePath='/private/123'),
+            mode_order=mode_order(0), mode_order_index=0, mode='fabric-only', seed=0, np=125,
+            lambda_events_per_min=480, duration_min=60, shipment=64, epochs_target=60,
+            git_commit='b' * 40, gate_transaction_hash='0x1', prover='cuda',
+            measurement=dict(status='censored', offered_events=10))
+        self.assertFalse(analyze([value], allow_partial=True)['formal'])
+        value['topologyEvidence']['fabricProcesses'].pop('peer2')
+        with self.assertRaises(ValueError):
+            analyze([value], allow_partial=True)
+
 
 class NativeTopologyChecks(unittest.TestCase):
+    def test_anchor_startup_uses_trusted_manifest_and_cleans_up_on_caller_error(self):
+        import native_topology as native
+        from native_stack import Diagnostic
+
+        class PreparedStack(Diagnostic):
+            def execute(self, source_snapshot):
+                (self.runtime / 'channel.block').write_bytes(b'channel')
+                return {'source': source_snapshot}
+
+            def start(self, name, argv, env):
+                # Replace only the unavailable Node/EVM service with a sleeping child.
+                self.anchor_argv, self.anchor_env = argv, env
+                super().start(name, [sys.executable, '-c', 'import time; time.sleep(30)'], {})
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as patches:
+            root = Path(tmp)
+            (root / 'tools').mkdir()
+            (root / 'tools/ready.json').write_text('{}')
+            (root / 'output').mkdir()
+            repo = Path(__file__).resolve().parents[1]
+            created = []
+            def stack_factory(*args):
+                stack = PreparedStack(*args)
+                created.append(stack)
+                return stack
+            patches.enter_context(patch.object(native, 'require_allocation'))
+            patches.enter_context(patch('native_tools.install'))
+            patches.enter_context(patch.object(native, 'check_ports'))
+            patches.enter_context(patch.object(native, 'Diagnostic', side_effect=stack_factory))
+            patches.enter_context(patch.object(native, 'verify_native_topology', return_value=native_evidence()))
+            patches.enter_context(patch.object(native, 'process_identity', side_effect=lambda pid: dict(pid=pid)))
+            patches.enter_context(patch.object(native, 'http_json', return_value=dict(status='ok', protocolVersion=2,
+                verificationKind='sp1-groth16', registry='0x' + '11' * 20)))
+            patches.enter_context(patch.dict(os.environ, SLURM_JOB_ID='123'))
+            manifest = root / 'policy.json'
+            manifest.write_text('{}')
+            with self.assertRaisesRegex(RuntimeError, 'caller failure'):
+                with native.running_stack(repo, root, root / 'tools', 'b' * 40, policy_manifest=manifest) as env:
+                    self.assertEqual(env['EUDR_ANCHOR_SERVER'], 'http://127.0.0.1:18546')
+                    self.assertEqual(created[0].anchor_env['POLICY_MANIFEST'], str(manifest.resolve()))
+                    self.assertEqual(created[0].anchor_env['ANVIL_RPC'], 'http://127.0.0.1:18545')
+                    self.assertEqual(created[0].anchor_env['E2_ANCHOR_LISTEN'], '127.0.0.1:18546')
+                    self.assertEqual(created[0].anchor_argv, ['node', repo / 'contracts/test/anvil_sp1_anchor_server.mjs'])
+                    self.assertTrue((root / 'output/native-anchor.json').is_file())
+                    raise RuntimeError('caller failure')
+            self.assertIsNotNone(created[0].children[0][1].poll())
+
     def test_raft_membership_and_two_orgs_are_required(self):
         from native_topology import validate_channel
         orderer = {"values": {"ConsensusType": {"value": {"type": "etcdraft", "metadata": {

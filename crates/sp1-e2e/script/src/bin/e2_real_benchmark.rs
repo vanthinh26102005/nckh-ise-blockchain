@@ -860,6 +860,103 @@ fn validate_preflight(record: &Value, revision: &str, host: &str, cli: &Cli) -> 
             bail!("E2 preflight is missing toolchain {key}");
         }
     }
+    let topology = &record["topology"];
+    let runtime = topology
+        .get("runtime")
+        .map_or(Some("docker"), Value::as_str);
+    if runtime == Some("native") {
+        let sha256 = |value: &Value| {
+            value.as_str().is_some_and(|text| {
+                text.len() == 64
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        };
+        if topology["sourceRevision"].as_str() != Some(revision)
+            || topology["computeHost"].as_str() != Some(host)
+            || !topology["jobId"].as_str().is_some_and(|s| {
+                !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+            })
+            || !sha256(&topology["channelBlockSHA256"])
+            || topology["anvilChainId"].as_str() != Some("0x7a69")
+            || topology["anvilClientVersion"]
+                .as_str()
+                .is_none_or(|s| s.is_empty())
+        {
+            bail!("native E2 topology source/host/allocation/channel/Anvil provenance differs");
+        }
+        let expected = [
+            "orderer1",
+            "orderer2",
+            "orderer3",
+            "peer1",
+            "peer2",
+            "chaincode1",
+            "chaincode2",
+            "gateway",
+            "anvil",
+        ];
+        let processes = topology["fabricProcesses"]
+            .as_object()
+            .ok_or_else(|| anyhow!("native E2 is missing process provenance"))?;
+        if processes.len() != expected.len()
+            || expected.iter().any(|name| !processes.contains_key(*name))
+        {
+            bail!("native E2 requires owned 2peer/3Raft/chaincode/Gateway/Anvil processes");
+        }
+        let mut pids = HashSet::new();
+        let mut owners = HashSet::new();
+        for process in processes.values() {
+            if ["pid", "startTicks"]
+                .iter()
+                .any(|key| process[key].as_u64().is_none_or(|v| v == 0))
+                || process["uid"].as_u64().is_none()
+                || process["executable"]
+                    .as_str()
+                    .is_none_or(|path| !PathBuf::from(path).is_absolute())
+                || !sha256(&process["executableSHA256"])
+            {
+                bail!("native E2 process identity/binary provenance is missing");
+            }
+            pids.insert(process["pid"].as_u64().unwrap());
+            owners.insert(process["uid"].as_u64().unwrap());
+        }
+        if pids.len() != expected.len() || owners.len() != 1 {
+            bail!("native E2 processes need distinct PIDs and one allocation owner");
+        }
+        let definitions = topology["committedDefinitions"]
+            .as_array()
+            .ok_or_else(|| anyhow!("native E2 is missing committed chaincode definitions"))?;
+        if definitions.len() != 2
+            || definitions[0] != definitions[1]
+            || definitions[0]["sequence"].as_u64() != Some(1)
+            || definitions[0]["version"].as_str() != Some("1.0")
+            || definitions[0]["endorsement_plugin"].as_str() != Some("escc")
+            || definitions[0]["validation_plugin"].as_str() != Some("vscc")
+            || definitions[0]["validation_parameter"].as_str()
+                != Some("CiwSDBIKCAISAggAEgIIARoNEgsKB09yZzFNU1AQAxoNEgsKB09yZzJNU1AQAw==")
+            || definitions[0]["approvals"] != json!({"Org1MSP":true,"Org2MSP":true})
+        {
+            bail!("native E2 peers must agree on the two-org AND endorsement definition");
+        }
+        let ledgers = topology["ledgerInfo"]
+            .as_array()
+            .ok_or_else(|| anyhow!("native E2 is missing peer ledgers"))?;
+        if ledgers.len() != 2
+            || ledgers[0] != ledgers[1]
+            || ledgers[0]["height"].as_u64().is_none_or(|v| v < 5)
+            || ["currentBlockHash", "previousBlockHash"]
+                .iter()
+                .any(|key| ledgers[0][key].as_str().is_none_or(|v| v.is_empty()))
+        {
+            bail!("native E2 peers must agree on committed ledger state");
+        }
+        return Ok(());
+    }
+    if runtime != Some("docker") {
+        bail!("unsupported E2 topology runtime");
+    }
     let expected = [
         "e2-orderer1.example.com",
         "e2-orderer2.example.com",
@@ -1167,6 +1264,100 @@ fn default_run_id() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_preflight_requires_owned_process_and_two_org_provenance() {
+        let cli = Cli::try_parse_from([
+            "e2_real_benchmark",
+            "--fabric-gateway",
+            "http://127.0.0.1:18080",
+            "--anchor-server",
+            "http://127.0.0.1:18546",
+        ])
+        .unwrap();
+        let mut record = json!({"kind":"e2_preflight", "protocolVersion":2,
+            "sourceRevision":"b".repeat(40), "computeHost":"fixture", "validationKind":"formal",
+            "fabricGateway":cli.fabric_gateway, "anchorServer":cli.anchor_server,
+            "hardware":{"hostname":"fixture", "cpu_model":"fixture", "cpu_logical":4,
+                "ram_bytes":64000, "gpu_model_driver":"fixture", "cuda_toolkit":"fixture", "os":"fixture"},
+            "software":{"sp1_version":sp1_sdk_version(), "rustc":"fixture", "cargo":"fixture"},
+            "topology":{"runtime":"native", "sourceRevision":"b".repeat(40), "computeHost":"fixture",
+                "jobId":"123", "channelBlockSHA256":"c".repeat(64), "fabricProcesses":{},
+                "anvilChainId":"0x7a69", "anvilClientVersion":"anvil/v1.8.6",
+                "committedDefinitions":[], "ledgerInfo":[]}});
+        for (i, name) in [
+            "orderer1",
+            "orderer2",
+            "orderer3",
+            "peer1",
+            "peer2",
+            "chaincode1",
+            "chaincode2",
+            "gateway",
+            "anvil",
+        ]
+        .iter()
+        .enumerate()
+        {
+            record["topology"]["fabricProcesses"][*name] = json!({"pid":i+100, "startTicks":42,
+                "uid":1000, "executable":format!("/prepared/{name}"), "executableSHA256":"d".repeat(64)});
+        }
+        let definition = json!({"sequence":1, "version":"1.0", "endorsement_plugin":"escc", "validation_plugin":"vscc",
+            "validation_parameter":"CiwSDBIKCAISAggAEgIIARoNEgsKB09yZzFNU1AQAxoNEgsKB09yZzJNU1AQAw==",
+            "approvals":{"Org1MSP":true,"Org2MSP":true}});
+        record["topology"]["committedDefinitions"] = json!([definition, definition]);
+        let ledger =
+            json!({"height":5, "currentBlockHash":"current", "previousBlockHash":"previous"});
+        record["topology"]["ledgerInfo"] = json!([ledger, ledger]);
+        assert!(validate_preflight(&record, &"b".repeat(40), "fixture", &cli).is_ok());
+        for broken in [
+            {
+                let mut v = record.clone();
+                v["topology"]["fabricProcesses"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("peer2");
+                v
+            },
+            {
+                let mut v = record.clone();
+                v["topology"]["fabricProcesses"]["peer1"]["uid"] = json!(2000);
+                v
+            },
+            {
+                let mut v = record.clone();
+                v["topology"]["fabricProcesses"]["peer1"]["executableSHA256"] = json!("");
+                v
+            },
+            {
+                let mut v = record.clone();
+                v["topology"]["sourceRevision"] = json!("a".repeat(40));
+                v
+            },
+            {
+                let mut v = record.clone();
+                v["topology"]["computeHost"] = json!("another-host");
+                v
+            },
+            {
+                let mut v = record.clone();
+                v["topology"]["committedDefinitions"][0]["approvals"]["Org2MSP"] = json!(false);
+                v
+            },
+            {
+                let mut v = record.clone();
+                v["topology"]["ledgerInfo"][1]["height"] = json!(6);
+                v
+            },
+            {
+                let mut v = record.clone();
+                v["topology"]["runtime"] = json!("unknown");
+                v
+            },
+        ] {
+            assert!(validate_preflight(&broken, &"b".repeat(40), "fixture", &cli).is_err());
+        }
+    }
 
     #[test]
     fn seeded_schedule_has_only_provable_lots() {

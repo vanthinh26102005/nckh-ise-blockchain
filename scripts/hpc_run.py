@@ -32,8 +32,8 @@ def validate_inputs(c, phase, revision):
     }[phase]
     native = c.get('container_runtime') == 'native'
     if native:
-        if phase not in ('gate', 'prepare', 'preflight'):
-            raise ValueError('native adapter supports E1 gate/prepare/preflight only')
+        if phase == 'e1':
+            raise ValueError('native topology is not used for E1 Path B')
         tools = c.get('native_tools')
         if not isinstance(tools, str) or not Path(tools).is_absolute() or not Path(tools).is_dir():
             raise ValueError('native_tools must be an existing absolute prepared tools directory')
@@ -97,6 +97,8 @@ def plan(c, phase, out, revision):
     policy = c.get('policy_manifest')
     native = c.get('container_runtime') == 'native'
     gateway_args = ['--fabric-gateway', 'http://127.0.0.1:18080'] if native else []
+    anchor_args = ['--anchor-server', 'http://127.0.0.1:18546'] if native else []
+    anvil_args = ['--anvil-rpc', 'http://127.0.0.1:18545'] if native else []
     epoch = c.get('epoch_base')
     if type(epoch) is not int or not 1 <= epoch < 2**32:
         raise ValueError('epoch_base must be a reviewed positive uint32')
@@ -163,7 +165,7 @@ def plan(c, phase, out, revision):
         measure = [step(['python3', 'scripts/e4_preflight.py', '--binary', gate, '--raw-dir', out / 'ab-raw',
                          '--out', out / 'ab-preflight.json', '--epoch-base', epoch, '--git-commit', revision,
                          '--policy-manifest', policy, *gateway_args,
-                         *(['--anvil-rpc', 'http://127.0.0.1:18545'] if native else [])])]
+                         *anvil_args])]
     elif phase in ('e2-pilot', 'e2'):
         binary = BIN + 'e2_real_benchmark'
         policy = str(out / 'e2-policy.json')  # Never merge away E2 runId/workloadSeeds.
@@ -172,8 +174,9 @@ def plan(c, phase, out, revision):
                 '--seeds', seeds, '--run-id', epoch]
         prepare = [step([binary, *axes, '--prepare-policy-manifest', policy])]
         measure = [step(['python3', 'scripts/e2_preflight.py', '--out', out / 'e2-preflight.json',
-                         '--source-revision', revision]),
+                         '--source-revision', revision, *gateway_args, *anchor_args, *anvil_args]),
                    step([binary, *axes, '--preflight', out / 'e2-preflight.json', '--out', out / 'e2-raw.jsonl']
+                        + gateway_args + anchor_args
                         + (['--accelerated'] if phase == 'e2-pilot' else [])),
                    step(['python3', 'scripts/e2_real_analyze.py', '--raw', out / 'e2-raw.jsonl',
                          '--policy-manifest', policy, '--out', out / 'e2-analysis.json', '--expected-seeds', seeds]
@@ -185,7 +188,8 @@ def plan(c, phase, out, revision):
         measure = [step(['python3', 'scripts/e3_run.py', '--binary', cell, '--gate', c['gate'],
                          '--policy-manifest', policy, '--mode', mode, '--seed', seed, '--prover', prover,
                          '--wall-time-s', wall, '--git-commit', revision,
-                         '--isolation-manifest', out / 'isolation.json', '--out', out / 'e3-cell.json'])]
+                         '--isolation-manifest', out / 'isolation.json', '--out', out / 'e3-cell.json',
+                         *gateway_args, *anchor_args, *anvil_args])]
     elif phase == 'e4':
         phase4, index = c.get('e4_phase'), c.get('e4_plan_index')
         if phase4 not in PHASES or type(index) is not int or not 0 <= index < (80 if phase4 == 'screening' else 270):
@@ -196,7 +200,8 @@ def plan(c, phase, out, revision):
                          '--e3-gate-manifest', c['gate'], '--preflight-ab', c['preflight'],
                          '--policy-manifest', policy, '--wall-time-s', wall, '--git-commit', revision,
                          '--created-at', datetime.now(timezone.utc).isoformat(), '--command', 'hpc_run.py e4 single-cell',
-                         '--out', out / 'raw.jsonl', '--manifest-out', out / 'manifest.json'])]
+                         '--out', out / 'raw.jsonl', '--manifest-out', out / 'manifest.json',
+                         *gateway_args, *anchor_args, *anvil_args])]
     else:
         raise ValueError('unknown HPC phase')
     if phase != 'prepare':
@@ -250,7 +255,8 @@ def main():
             env['POLICY_MANIFEST'] = value['policy_manifest']
             if native:
                 from native_topology import running_stack
-                env.update(owned.enter_context(running_stack(REPO, runtime, Path(c['native_tools']).resolve(), revision)))
+                env.update(owned.enter_context(running_stack(REPO, runtime, Path(c['native_tools']).resolve(), revision,
+                    policy_manifest=Path(value['policy_manifest']) if a.phase in ('e2-pilot', 'e2', 'e3', 'e4') else None)))
             else:
                 env['ANVIL_IMAGE'] = c['anvil_image']
                 run_step(step(['docker', 'image', 'inspect', c['anvil_image']], out / 'anvil-image.json'), env)

@@ -34,8 +34,8 @@ def render(config, phase, output_root, revision):
         raise ValueError('invalid Slurm token: qos')
     if config['container_runtime'] not in ('docker', 'native'):
         raise ValueError('container_runtime must be docker or native')
-    if config['container_runtime'] == 'native' and (phase not in ('gate', 'prepare', 'preflight') or config.get('commands', {}).get(phase) is not None):
-        raise ValueError('native adapter supports built-in E1 gate/prepare/preflight only')
+    if config['container_runtime'] == 'native' and (phase == 'e1' or config.get('commands', {}).get(phase) is not None):
+        raise ValueError('native topology requires a built-in SP1 phase; E1 Path B does not use it')
     if config.get('concurrency', 1) != 1:
         raise ValueError('fixed topology ports/names require one job at a time per compute host')
     budget = time_seconds(config['time'])

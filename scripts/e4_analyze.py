@@ -25,7 +25,7 @@ import re
 import statistics
 from collections import defaultdict
 from pathlib import Path
-from e4_preflight import validate_preflight, validate_receipt, validate_receipt_chain
+from e4_preflight import validate_preflight, validate_receipt, validate_receipt_chain, validate_topology_record
 from e4_plan import PHASES, generate_rows
 
 EPOCHS_TARGET = 4
@@ -142,6 +142,10 @@ def validate(records, manifest, cells, require_real, require_single_host, plan_r
             errors.append("formal E4 requires trusted registry manifest provenance")
         try:
             validate_preflight(manifest.get("preflight_ab") or {})
+            topology = (manifest.get('preflight_ab') or {}).get('topologyEvidence', {})
+            if topology.get('runtime') == 'native':
+                validate_topology_record(topology, manifest.get('software', {}).get('git_commit'),
+                                         manifest.get('hardware', {}).get('hostname'))
         except ValueError as error:
             errors.append(str(error))
         if manifest.get("hardware") != (manifest.get("preflight_ab") or {}).get("hardware"):
@@ -188,6 +192,15 @@ def validate(records, manifest, cells, require_real, require_single_host, plan_r
             errors.append(f"E4 raw axes do not match plan: {r['run_id']}")
         if require_real and r.get("registry_manifest_sha256") != manifest.get("registry_manifest_sha256"):
             errors.append(f"E4 record registry manifest differs: {r['run_id']}")
+        if require_real and (manifest.get('preflight_ab') or {}).get('topologyEvidence', {}).get('runtime') == 'native':
+            try:
+                observed = r.get('topologyEvidence', {})
+                if observed.get('runtime') != 'native':
+                    raise ValueError('native E4 record is missing its allocation topology evidence')
+                validate_topology_record(observed, manifest.get('software', {}).get('git_commit'),
+                                         manifest.get('hardware', {}).get('hostname'))
+            except ValueError as error:
+                errors.append(str(error))
         if require_real and r["status"] == "ok":
             expected_revision=manifest.get("software",{}).get("git_commit")
             if (not re.fullmatch(r"[0-9a-f]{40}",str(expected_revision or "")) or r.get("sourceRevision")!=expected_revision

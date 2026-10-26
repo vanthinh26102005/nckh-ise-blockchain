@@ -1,4 +1,4 @@
-"""Owned native Fabric lifecycle and live topology observation for E1 on Slurm."""
+"""Owned native Fabric lifecycle and live topology observation on Slurm."""
 from contextlib import contextmanager
 import hashlib
 import json
@@ -15,6 +15,7 @@ from native_stack import (ADMIN_PORTS, CC_PORTS, ORDERER_PORTS, PEER_PORTS, CHAN
 PROC = Path('/proc')
 GATEWAY = 'http://127.0.0.1:18080'
 ANVIL = 'http://127.0.0.1:18545'
+ANCHOR = 'http://127.0.0.1:18546'
 
 
 def sha(path):
@@ -125,7 +126,7 @@ def verify_native_topology(state_path, fabric_gateway, anvil_rpc):
 
 
 @contextmanager
-def running_stack(repo, run, tools, revision):
+def running_stack(repo, run, tools, revision, *, policy_manifest=None):
     require_allocation()
     from native_tools import install
     if not (tools / 'ready.json').is_file():
@@ -134,7 +135,8 @@ def running_stack(repo, run, tools, revision):
     runtime = run / 'native-runtime'
     create_runtime(runtime)
     check_ports([*ORDERER_PORTS, *ADMIN_PORTS, *PEER_PORTS, *CC_PORTS, 17061, 19061,
-                 19441, 19442, 19443, 19451, 19452, 18080, 18545])
+                 19441, 19442, 19443, 19451, 19452, 18080, 18545,
+                 *([18546] if policy_manifest is not None else [])])
     stack = Diagnostic(repo, runtime, tools)
     def terminate(*_):
         raise SystemExit(143)
@@ -153,7 +155,25 @@ def running_stack(repo, run, tools, revision):
         path.write_text(json.dumps(state, indent=2) + '\n')
         evidence = verify_native_topology(path, GATEWAY, ANVIL)
         (run / 'output/native-topology.json').write_text(json.dumps(evidence, indent=2) + '\n')
-        yield dict(EUDR_TOPOLOGY_RUNTIME='native', EUDR_NATIVE_TOPOLOGY=str(path), ANVIL_RPC=ANVIL)
+        env = dict(EUDR_TOPOLOGY_RUNTIME='native', EUDR_NATIVE_TOPOLOGY=str(path), ANVIL_RPC=ANVIL)
+        if policy_manifest is not None:
+            stack.start('anchor', ['node', repo / 'contracts/test/anvil_sp1_anchor_server.mjs'],
+                        dict(POLICY_MANIFEST=str(policy_manifest.resolve()), ANVIL_RPC=ANVIL,
+                             E2_ANCHOR_LISTEN='127.0.0.1:18546'))
+            def anchor_ready():
+                health = http_json(ANCHOR + '/health')
+                if (health.get('status') != 'ok' or health.get('protocolVersion') != 2
+                        or health.get('verificationKind') != 'sp1-groth16'
+                        or not health.get('registry')):
+                    raise RuntimeError('native anchor did not initialize the trusted policy registry')
+                return health
+            health = stack.retry(anchor_ready)
+            (run / 'output/native-anchor.json').write_text(json.dumps(dict(
+                sourceRevision=revision, jobId=os.environ['SLURM_JOB_ID'], computeHost=socket.gethostname(),
+                endpoint=ANCHOR, policyManifestSHA256=sha(policy_manifest), health=health,
+                process=process_identity(stack.children[-1][1].pid)), indent=2) + '\n')
+            env['EUDR_ANCHOR_SERVER'] = ANCHOR
+        yield env
         stack.alive()
     finally:
         try:

@@ -32,7 +32,7 @@ import subprocess
 import statistics
 from pathlib import Path
 from urllib.parse import urlparse
-from e4_preflight import policy_manifest, validate_preflight, validate_receipt
+from e4_preflight import policy_manifest, validate_preflight, validate_receipt, validate_topology_record, verify_topology
 
 LAMBDA_EVENTS_PER_MIN = 3.84
 EPOCHS_TARGET = 4
@@ -203,7 +203,7 @@ class RealE3Executor:
                  binary=None, fabric_gateway=None, anchor_server=None, prover="cpu"):
         self.wall_time_s = wall_time_s
         self.split_host = split_host
-        self.e3_manifest_ref = e3_manifest_ref
+        self.e3_manifest_ref = str(e3_manifest_ref) if e3_manifest_ref is not None else None
         self.binary = binary
         self.fabric_gateway = fabric_gateway
         self.anchor_server = anchor_server
@@ -306,12 +306,14 @@ def build_manifest(phase, rows, executor, args):
             "prover": "mock" if executor.name == "mock" else args.prover,
         },
         "preflight_ab": args.preflight,
+        "topologyEvidence": getattr(args, 'topology', None),
         "e3_gate_passed": args.gate is not None,
         "e3_manifest_ref": getattr(executor, "e3_manifest_ref", None),
         "software": {
             "git_commit": args.git_commit,
             "sp1_version": args.preflight.get("sp1SdkVersion") if args.preflight else None,
             "fabric_images": args.preflight.get("topologyEvidence", {}).get("fabricContainers") if args.preflight else None,
+            "fabric_preflight_processes": args.preflight.get("topologyEvidence", {}).get("fabricProcesses") if args.preflight else None,
             "anvil_version": args.preflight.get("topologyEvidence", {}).get("anvilClientVersion") if args.preflight else None,
         },
     }
@@ -329,6 +331,7 @@ def main():
     parser.add_argument("--real-binary", type=Path)
     parser.add_argument("--fabric-gateway", default="http://127.0.0.1:8080")
     parser.add_argument("--anchor-server", default="http://127.0.0.1:8546")
+    parser.add_argument("--anvil-rpc", default="http://127.0.0.1:8545")
     parser.add_argument("--e3-gate-manifest", type=Path)
     parser.add_argument("--preflight-ab", type=Path)
     parser.add_argument("--policy-manifest", type=Path)
@@ -410,13 +413,17 @@ def main():
             parser.error("E4 preflight and run must use the same Git commit")
         if args.preflight.get("computeHost") != socket.gethostname():
             parser.error("E4 run must use the same compute host as CPU/GPU preflight")
-        required_containers = {
-            "e2-orderer1.example.com", "e2-orderer2.example.com", "e2-orderer3.example.com",
-            "e2-peer0.org1.example.com", "e2-peer0.org2.example.com",
-        }
         evidence = args.preflight.get("topologyEvidence", {})
-        if set(evidence.get("fabricContainers", {})) != required_containers or not evidence.get("anvilChainId"):
-            parser.error("E4 preflight is missing observed Fabric/Anvil topology evidence")
+        try:
+            validate_topology_record(evidence, args.git_commit, socket.gethostname())
+        except ValueError as error:
+            parser.error(str(error))
+        args.topology = evidence
+        if evidence.get('runtime') == 'native':
+            args.topology = verify_topology(args.fabric_gateway, args.anvil_rpc)
+            validate_topology_record(args.topology, args.git_commit, socket.gethostname())
+            if args.topology.get('runtime') != 'native':
+                parser.error('native E4 requires a live native topology in this allocation')
         local = {"localhost", "127.0.0.1", "::1"}
         split_host = (urlparse(args.fabric_gateway).hostname not in local
                       or urlparse(args.anchor_server).hostname not in local)
@@ -460,6 +467,7 @@ def main():
                 "offered_load_epm": round(LAMBDA_EVENTS_PER_MIN * int(row["np"]), 4),
                 "epochs_target": EPOCHS_TARGET,
                 "executor": executor.name,
+                "topologyEvidence": getattr(args, 'topology', None),
                 **result,
             }
             f.write(json.dumps(record) + "\n")
