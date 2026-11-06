@@ -16,6 +16,18 @@ import copy
 
 
 class NativeHPCPlanning(unittest.TestCase):
+    def test_e4_collects_gpu_readiness_inside_each_allocation_without_cpu_ab(self):
+        c = self.config(Path('/external/tools'))
+        c.update(gate='/external/gate.json', policy_manifest='/external/catalog.json', preflight='/external/old-ab.json',
+                 e4_phase='screening', e4_plan_index=0)
+        steps = plan(c, 'e4', Path('/external/output'), 'a' * 40)['measure']
+        self.assertTrue(any('scripts/e2_preflight.py' in step['argv'] for step in steps))
+        readiness = next(step['argv'] for step in steps if 'scripts/e2_preflight.py' in step['argv'])
+        runner = next(step['argv'] for step in steps if 'scripts/e4_run.py' in step['argv'])
+        self.assertEqual(readiness[readiness.index('--source-revision') + 1], 'a' * 40)
+        self.assertEqual(runner[runner.index('--runtime-preflight') + 1], '/external/output/e4-preflight.json')
+        self.assertNotIn('--preflight-ab', runner)
+
     def config(self, tools):
         return dict(partition="normal", account="uit", qos="mig2-35", gres="gpu:2g.35gb:1",
                     time="02:00:00", container_runtime="native", compute_host="h200node01",
@@ -70,7 +82,7 @@ class NativeHPCPlanning(unittest.TestCase):
     def test_native_inputs_still_require_tools_and_matching_gate_for_e2(self):
         with tempfile.TemporaryDirectory() as tmp:
             c = self.config(Path(tmp))
-            for phase in ("e2-pilot", "e2"):
+            for phase in ("e2-pilot", "e2-paced-pilot", "e2"):
                 with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, 'requires an existing absolute gate'):
                     validate_inputs(c, phase, "a" * 40)
             c["native_tools"] = "relative/tools"
@@ -100,6 +112,7 @@ class NativeHPCPlanning(unittest.TestCase):
 
     def test_native_e2_plan_binds_preflight_and_binary_to_the_owned_services(self):
         c = self.config(Path('/external/tools'))
+        c['pacing_max_lag_ms'] = 1000
         for phase in ('e2-pilot', 'e2'):
             value = plan(c, phase, Path('/external/output'), 'b' * 40)
             preflight, run = value['measure'][1]['argv'], value['measure'][2]['argv']
@@ -111,6 +124,30 @@ class NativeHPCPlanning(unittest.TestCase):
             self.assertEqual(run[run.index('--seeds') + 1], '1' if phase == 'e2-pilot' else '30')
             self.assertEqual('--accelerated' in run, phase == 'e2-pilot')
 
+    def test_formal_e2_requires_a_predeclared_pacing_limit(self):
+        c = self.config(Path('/external/tools'))
+        with self.assertRaisesRegex(ValueError, 'pacing'):
+            plan(c, 'e2', Path('/external/output'), 'b' * 40)
+        c['pacing_max_lag_ms'] = 1000
+        value = plan(c, 'e2', Path('/external/output'), 'b' * 40)
+        for command in (value['prepare'][0]['argv'], value['measure'][2]['argv']):
+            self.assertEqual(command[command.index('--pacing-max-lag-ms') + 1], '1000')
+
+    def test_paced_pilot_is_short_nonformal_and_requires_a_lag_limit(self):
+        c = self.config(Path('/external/tools'))
+        with self.assertRaisesRegex(ValueError, 'pacing'):
+            plan(c, 'e2-paced-pilot', Path('/external/output'), 'b' * 40)
+        c['pacing_max_lag_ms'] = 125
+        value = plan(c, 'e2-paced-pilot', Path('/external/output'), 'b' * 40)
+        prepare = value['prepare'][0]['argv']
+        run, analyze = value['measure'][2]['argv'], value['measure'][3]['argv']
+        for command in (prepare, run):
+            self.assertEqual(command[command.index('--pacing-max-lag-ms') + 1], '125')
+        self.assertEqual(run[run.index('--duration-min') + 1], '1')
+        self.assertEqual(run[run.index('--seeds') + 1], '1')
+        self.assertNotIn('--accelerated', run)
+        self.assertIn('--allow-partial', analyze)
+
     def test_native_campaign_scripts_keep_gate_catalog_and_pilot_checks(self):
         import hashlib
         from test_e4 import preflight_fixture
@@ -121,7 +158,7 @@ class NativeHPCPlanning(unittest.TestCase):
                 verificationKind='sp1-groth16', anvilReceiptStatus=1, registry='0x' + '11' * 20,
                 tamperedChildRejected=True, tamperedAggregateProofRejected=True, tamperedAggregateValuesRejected=True,
                 policyProgramVKeyDigest='leaf', aggregateProgramVKeyDigest='aggregate', aggregateProgramVKey='program')
-            policy = dict(protocolVersion=2, leafVKeyDigest='leaf', aggregateVKeyDigest='aggregate', aggregateProgramVKey='program')
+            policy = dict(protocolVersion=2, sourceRevision='b' * 40, leafVKeyDigest='leaf', aggregateVKeyDigest='aggregate', aggregateProgramVKey='program')
             preflight = preflight_fixture()
             preflight.update(gitCommit='b' * 40, computeHost='h200node01',
                 registry_manifest_sha256=hashlib.sha256(json.dumps(policy).encode()).hexdigest())
@@ -133,21 +170,71 @@ class NativeHPCPlanning(unittest.TestCase):
                 path.write_text(json.dumps(record))
                 c[name] = str(path)
             c.update(time='40:00:00', pilot_reviewed=True, e3_seed=0, e3_mode='proposed',
-                     e4_phase='screening', e4_plan_index=0)
-            for phase in ('e2-pilot', 'e2', 'e3', 'e4'):
+                     e4_phase='screening', e4_plan_index=0, pacing_max_lag_ms=1000)
+            for phase in ('e2-pilot', 'e2-paced-pilot', 'e2', 'e3', 'e4'):
                 with self.subTest(phase=phase):
                     script = render(c, phase, root / 'runs', 'b' * 40)
                     checked = subprocess.run(['bash', '-n'], input=script, text=True, capture_output=True)
                     self.assertEqual(checked.returncode, 0, checked.stderr)
+            policy['sourceRevision'] = 'c' * 40
+            Path(c['policy_manifest']).write_text(json.dumps(policy))
+            with self.assertRaisesRegex(ValueError, 'catalog source revision'):
+                validate_inputs(c, 'e3', 'b' * 40)
+            policy['sourceRevision'] = 'b' * 40
+            Path(c['policy_manifest']).write_text(json.dumps(policy))
             gate['tamperedChildRejected'] = False
             Path(c['gate']).write_text(json.dumps(gate))
-            for phase in ('e2-pilot', 'e2', 'e3', 'e4'):
+            for phase in ('e2-pilot', 'e2-paced-pilot', 'e2', 'e3', 'e4'):
                 with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, 'tamper gate'):
                     render(c, phase, root / 'runs', 'b' * 40)
 
 
 
 class NativeCampaignEvidence(unittest.TestCase):
+    def test_e4_accepts_allocation_gpu_readiness_without_ab_samples(self):
+        import csv
+        import e4_plan
+        import e4_run
+        from test_e2_real_analyze import complete_fixture
+        from test_e4 import PAIR
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as patches:
+            root = Path(tmp)
+            row = next(e4_plan.generate_rows(e4_plan.PHASES))
+            with (root / 'plan.csv').open('w') as stream:
+                writer = csv.DictWriter(stream, fieldnames=list(row)); writer.writeheader(); writer.writerow(row)
+            (root / 'policy.json').write_text(json.dumps(dict(protocolVersion=2, acceptedPolicies=[PAIR], workloads=[dict(
+                **{k: row[k] for k in ('seed', 'np', 'shipment', 'epoch_s')}, epochs=4)])))
+            (root / 'gate.json').write_text(json.dumps(dict(protocolVersion=2, verificationKind='sp1-groth16',
+                registry='0x'+'11'*20, status='passed', anvilReceiptStatus=1, transactionHash='0x1', gitCommit='b'*40)))
+            preflight = complete_fixture(seeds=1, lots_per_seed=1)[0][0]['preflight']
+            preflight['topology'] = native_evidence()
+            (root / 'preflight.json').write_text(json.dumps(preflight))
+            (root / 'binary').touch()
+            argv = ['e4_run', '--plan', str(root/'plan.csv'), '--phase', 'screening', '--executor', 'real-e3',
+                '--out', str(root/'raw.jsonl'), '--manifest-out', str(root/'manifest.json'), '--wall-time-s', '7200',
+                '--prover', 'cuda', '--real-binary', str(root/'binary'), '--e3-gate-manifest', str(root/'gate.json'),
+                '--runtime-preflight', str(root/'preflight.json'), '--policy-manifest', str(root/'policy.json'),
+                '--git-commit', 'b'*40, '--fabric-gateway', 'http://127.0.0.1:18080',
+                '--anchor-server', 'http://127.0.0.1:18546', '--anvil-rpc', 'http://127.0.0.1:18545']
+            patches.enter_context(patch.object(sys, 'argv', argv))
+            patches.enter_context(patch.object(e4_run.socket, 'gethostname', return_value='fixture'))
+            patches.enter_context(patch.object(e4_run, 'verify_topology', return_value=native_evidence()))
+            patches.enter_context(patch.object(e4_run.RealE3Executor, 'run', return_value=dict(status='censored')))
+            patches.enter_context(patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': 'MIG-fixture', 'SLURM_JOB_ID': '123'}))
+            e4_run.main()
+            result = json.loads((root/'raw.jsonl').read_text())
+            manifest = json.loads((root/'manifest.json').read_text())
+            self.assertEqual(result['runtimePreflight']['topology']['jobId'], '123')
+            self.assertEqual(result['runtimePreflight']['sourceRevision'], 'b'*40)
+            self.assertEqual(result['gpuAllocation'], {'cudaVisibleDevices': 'MIG-fixture', 'slurmJobId': '123'})
+            self.assertEqual(manifest['software']['sp1_version'], '6.3.1')
+            self.assertEqual(manifest['software']['anvil_version'], preflight['topology']['anvilClientVersion'])
+            argv[argv.index('--out') + 1] = str(root/'missing-gpu-raw.jsonl')
+            argv[argv.index('--manifest-out') + 1] = str(root/'missing-gpu-manifest.json')
+            with patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '  '}), self.assertRaises(SystemExit):
+                e4_run.main()
+            self.assertFalse((root/'missing-gpu-raw.jsonl').exists())
+
     def test_e4_records_current_allocation_instead_of_preflight_process_ids(self):
         import csv
         import hashlib

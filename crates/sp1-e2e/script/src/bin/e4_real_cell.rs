@@ -19,7 +19,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -39,6 +39,8 @@ struct Cli {
     seed: u64,
     #[arg(long)]
     wall_time_s: Option<u64>,
+    #[arg(long)]
+    pacing_max_lag_ms: Option<u64>,
     #[arg(long, default_value = "http://127.0.0.1:8080")]
     fabric_gateway: String,
     #[arg(long, default_value = "http://127.0.0.1:8546")]
@@ -55,6 +57,9 @@ struct Cli {
     e4_local_smoke: bool,
     #[arg(long)]
     prepare_policy_manifest: Option<std::path::PathBuf>,
+    /// Inspect the deterministic synthetic schedule without proving or connecting to services.
+    #[arg(long, conflicts_with_all = ["prepare_policy_manifest", "local_smoke", "e4_local_smoke"])]
+    inspect_schedule: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -88,6 +93,67 @@ enum Message {
 
 const FABRIC_WORKERS: usize = 32;
 
+#[derive(Default)]
+struct ShipmentAcknowledgements {
+    latest: Option<Instant>,
+    events: usize,
+}
+
+impl ShipmentAcknowledgements {
+    fn add(&mut self, acknowledged: Instant, events: usize, shipment_end: bool) -> Option<(Instant, usize)> {
+        self.latest = Some(self.latest.map_or(acknowledged, |latest| latest.max(acknowledged)));
+        self.events += events;
+        if shipment_end {
+            Some((self.latest.take().unwrap(), std::mem::take(&mut self.events)))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+struct OfferTrace(Mutex<Vec<[u64; 4]>>);
+
+impl OfferTrace {
+    #[cfg(test)]
+    fn record(&self, leaf: u64, event: u64, due_ms: u64, actual_ms: u64) {
+        self.0.lock().unwrap().push([leaf, event, due_ms, actual_ms]);
+    }
+
+    fn record_now(&self, leaf: u64, event: u64, due_ms: u64, started: Instant) {
+        let mut rows = self.0.lock().unwrap();
+        let actual_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        rows.push([leaf, event, due_ms, actual_ms]);
+    }
+
+    fn snapshot(&self) -> Vec<[u64; 4]> {
+        let mut rows = self.0.lock().unwrap().clone();
+        rows.sort_unstable_by_key(|row| (row[0], row[1]));
+        rows
+    }
+}
+
+fn schedule_fingerprint(tasks: &[Vec<LeafTask>]) -> Result<String> {
+    let schedule: Vec<[u64; 3]> = tasks.iter().flatten().enumerate()
+        .flat_map(|(leaf, task)| task.due_ms.iter().enumerate()
+            .map(move |(event, due)| [leaf as u64, event as u64, *due]))
+        .collect();
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&schedule)?)))
+}
+
+fn schedule_summary(cli: &Cli, tasks: &[Vec<LeafTask>]) -> Result<Value> {
+    let mut digest = Sha256::new();
+    for witness in tasks.iter().flatten().flat_map(|task| &task.events) {
+        digest.update(witness.event_bytes);
+    }
+    Ok(json!({"seed":cli.seed,"np":cli.np,"shipment":cli.shipment,"epoch_s":cli.epoch_s,"epochs":cli.epochs,
+        "offeredEvents":tasks.iter().flatten().map(|task|task.events.len()).sum::<usize>(),
+        "offeredShipments":tasks.iter().flatten().filter(|task|task.shipment_end).count(),
+        "perEpochEvents":tasks.iter().map(|epoch|epoch.iter().map(|task|task.events.len()).sum::<usize>()).collect::<Vec<_>>(),
+        "perEpochShipments":tasks.iter().map(|epoch|epoch.iter().filter(|task|task.shipment_end).count()).collect::<Vec<_>>(),
+        "digest":bytes32_slice(&digest.finalize()),"scheduleSha256":schedule_fingerprint(tasks)?}))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if cli.np == 0
@@ -96,6 +162,11 @@ fn main() -> Result<()> {
         || cli.epochs == 0
     {
         bail!("invalid E4 cell axes");
+    }
+    validate_pacing_configuration(&cli)?;
+    if cli.inspect_schedule {
+        println!("{}", schedule_summary(&cli, &schedule(&cli)?)?);
+        return Ok(());
     }
     if cli.local_smoke {
         validate_local_smoke(&cli)?;
@@ -110,6 +181,18 @@ fn main() -> Result<()> {
         ProverKind::Cpu => run(cli, ProverClient::builder().cpu().build()),
         ProverKind::Cuda => run_cuda(cli),
     }
+}
+
+fn validate_pacing_configuration(cli: &Cli) -> Result<()> {
+    let horizon = cli.epoch_s.checked_mul(cli.epochs).and_then(|v| v.checked_mul(1000))
+        .context("pacing horizon overflow")?;
+    if cli.pacing_max_lag_ms.is_some_and(|limit| limit >= horizon)
+        || (cli.prepare_policy_manifest.is_some() && !cli.local_smoke && !cli.e4_local_smoke
+            && cli.pacing_max_lag_ms.is_none())
+    {
+        bail!("formal workload preparation requires a predeclared pacing limit within the horizon");
+    }
+    Ok(())
 }
 
 fn validate_local_smoke(cli: &Cli) -> Result<()> {
@@ -178,15 +261,14 @@ fn run<P: Prover>(cli: Cli, client: P) -> Result<()> {
     let epoch_key = setup_epoch_prover(&client).map_err(|error| anyhow!(error))?;
     if let Some(path)=&cli.prepare_policy_manifest {
         if path.exists() { bail!("policy manifest output exists"); }
+        let mut workload = schedule_summary(&cli, &tasks)?;
+        workload["pacingMaxLagMs"] = json!(cli.pacing_max_lag_ms);
         let value=json!({"protocolVersion":2,"sourceRevision":sp1_e2e::source_revision(),"syntheticFixture":true,"seed":cli.seed,
             "validationKind":if cli.e4_local_smoke {"e4-local-smoke"} else if cli.local_smoke {"local-smoke"} else {"formal"},
             "certificateRoot":bytes32(registry.root()),"polygonCommitment":bytes32(eudr_policy::polygon_commitment(&registry.polygon,registry.polygon_nonce)),
             "leafProgramVKey":leaf_key.verifying_key().bytes32(),"aggregateProgramVKey":epoch_key.verifying_key().bytes32(),
             "leafVKeyDigest":bytes32(leaf_key.verifying_key().hash_bytes()),"aggregateVKeyDigest":bytes32(epoch_key.verifying_key().hash_bytes()),
-            "workloadDigest":workload_digest,"workloads":[{"seed":cli.seed,"np":cli.np,"shipment":cli.shipment,"epoch_s":cli.epoch_s,"epochs":cli.epochs,"offeredEvents":all_events.len(),"offeredShipments":tasks.iter().flatten().filter(|t|t.shipment_end).count(),
-                "perEpochEvents":tasks.iter().map(|epoch|epoch.iter().map(|t|t.events.len()).sum::<usize>()).collect::<Vec<_>>(),
-                "perEpochShipments":tasks.iter().map(|epoch|epoch.iter().filter(|t|t.shipment_end).count()).collect::<Vec<_>>(),
-                "digest":workload_digest}],"credentialDepth":16,"nullifierDepth":256});
+            "workloadDigest":workload_digest,"workloads":[workload],"credentialDepth":16,"nullifierDepth":256});
         std::fs::write(path,serde_json::to_vec_pretty(&value)?)?;return Ok(());
     }
     sp1_e2e::require_registry_configuration(&registry,&leaf_key.verifying_key().bytes32(),&epoch_key.verifying_key().bytes32(),leaf_key.verifying_key().hash_bytes(),epoch_key.verifying_key().hash_bytes()).map_err(|e|anyhow!(e))?;
@@ -227,16 +309,19 @@ fn run<P: Prover>(cli: Cli, client: P) -> Result<()> {
         .filter(|leaf| leaf.shipment_end)
         .count();
     let stop = Arc::new(AtomicBool::new(false));
+    let offer_trace = Arc::new(OfferTrace::default());
+    let producer_trace = offer_trace.clone();
     let (sender, receiver) = mpsc::sync_channel(32);
     let producer_stop = stop.clone();
     let producer =
-        thread::spawn(move || produce(tasks, fabric, sender, started, deadline, producer_stop, cli.local_smoke || cli.e4_local_smoke));
+        thread::spawn(move || produce(tasks, fabric, sender, started, deadline, producer_stop, producer_trace, cli.local_smoke || cli.e4_local_smoke));
 
     let archive=std::env::var("EUDR_PRIVATE_ARCHIVE").ok().map(std::path::PathBuf::from);
     if let Some(path)=&archive { if !path.is_absolute() || path.starts_with(std::env::current_dir()?) || path.exists() {bail!("private archive must be a fresh absolute directory outside workspace");} std::fs::create_dir_all(path)?; }
     let mut archive_lots=Vec::new();
     let mut leaves: Vec<SP1ProofWithPublicValues> = Vec::new();
     let mut acknowledged: Vec<(Instant, usize)> = Vec::new();
+    let mut shipment_ack = ShipmentAcknowledgements::default();
     let mut leaf_ms = Vec::new();
     let mut aggregate_ms = Vec::new();
     let mut audit_ms = Vec::new();
@@ -299,6 +384,7 @@ fn run<P: Prover>(cli: Cli, client: P) -> Result<()> {
                 let acknowledged_at = task
                     .acknowledged_at
                     .context("missing Fabric acknowledgement")?;
+                let completed_shipment = shipment_ack.add(acknowledged_at, input.events.len(), task.shipment_end);
                 if cli.mode == Mode::VecroAdapted {
                     let body = json!({
                         "programVKey": leaf_key.verifying_key().bytes32(),
@@ -316,9 +402,9 @@ fn run<P: Prover>(cli: Cli, client: P) -> Result<()> {
                     {
                         bail!("adapted token root disagrees with SP1 policy proof");
                     }
-                    audit_ms.push(acknowledged_at.elapsed().as_millis() as f64);
                     committed_events += input.events.len();
-                    if task.shipment_end {
+                    if let Some((last_ack, _)) = completed_shipment {
+                        audit_ms.push(last_ack.elapsed().as_millis() as f64);
                         committed_shipments += 1;
                     }
                     gas.push(
@@ -334,15 +420,18 @@ fn run<P: Prover>(cli: Cli, client: P) -> Result<()> {
                     );
                     transactions.push(receipt);
                 } else {
-                    if task.shipment_end {
+                    if let Some(shipment) = completed_shipment {
                         pending_shipments += 1;
+                        acknowledged.push(shipment);
                     }
-                    acknowledged.push((acknowledged_at, input.events.len()));
                     leaves.push(proof);
                 }
                 Ok(())
             })(),
             Message::EpochEnd(epoch_id) => (|| {
+                if shipment_ack.events != 0 {
+                    bail!("epoch ended mid-shipment");
+                }
                 if cli.mode == Mode::VecroAdapted {
                     epochs_completed += 1;
                     return Ok(());
@@ -451,6 +540,7 @@ fn run<P: Prover>(cli: Cli, client: P) -> Result<()> {
             "queue_drained": complete,
             "elapsed_s": elapsed_s,
             "offered_events": offered_events,
+            "offerTimingMs": offer_trace.snapshot(),
             "offered_shipments": offered_shipments,
             "committed_events": committed_events,
             "committed_shipments": committed_shipments,
@@ -508,10 +598,12 @@ fn run_baseline(cli: Cli) -> Result<()> {
         .wall_time_s
         .map(|seconds| started + Duration::from_secs(seconds));
     let stop = Arc::new(AtomicBool::new(false));
+    let offer_trace = Arc::new(OfferTrace::default());
+    let producer_trace = offer_trace.clone();
     let (sender, receiver) = mpsc::sync_channel(32);
     let producer_stop = stop.clone();
     let producer =
-        thread::spawn(move || produce(tasks, fabric, sender, started, deadline, producer_stop, cli.local_smoke));
+        thread::spawn(move || produce(tasks, fabric, sender, started, deadline, producer_stop, producer_trace, cli.local_smoke));
     let mut digest = Sha256::new();
     let mut pending_events = 0_usize;
     let mut pending_since = None;
@@ -539,10 +631,8 @@ fn run_baseline(cli: Cli) -> Result<()> {
                     digest.update(witness.event_bytes);
                 }
                 pending_events += task.events.len();
-                pending_since.get_or_insert(
-                    task.acknowledged_at
-                        .context("missing Fabric acknowledgement")?,
-                );
+                let acknowledged = task.acknowledged_at.context("missing Fabric acknowledgement")?;
+                pending_since = Some(pending_since.map_or(acknowledged, |latest: Instant| latest.max(acknowledged)));
                 if task.shipment_end {
                     if let Some(endpoint) = &anchor {
                         let body = json!({"shipmentId": task.shipment_id.to_string(),
@@ -614,6 +704,7 @@ fn run_baseline(cli: Cli) -> Result<()> {
             "censor_reason": reason.or_else(|| if complete { None } else { Some("wall_time_or_incomplete_epoch".to_string()) }),
             "epochs_completed": epochs_completed, "queue_drained": complete,
             "elapsed_s": elapsed_s, "offered_events": offered_events, "committed_events": committed_events,
+            "offerTimingMs": offer_trace.snapshot(),
             "offered_shipments": offered_shipments,
             "committed_shipments": committed_shipments,
             "leaf_samples": [], "aggregate_samples": [], "audit_samples": audit_ms,
@@ -646,6 +737,7 @@ fn produce(
     started: Instant,
     deadline: Option<Instant>,
     stop: Arc<AtomicBool>,
+    trace: Arc<OfferTrace>,
     accelerated: bool,
 ) -> Result<()> {
     let total = tasks.iter().map(Vec::len).sum::<usize>();
@@ -671,11 +763,12 @@ fn produce(
             let result_sender = result_sender.clone();
             let stop = stop.clone();
             let released = released.clone();
+            let trace = trace.clone();
             thread::spawn(move || {
                 for (index, mut leaf) in assigned {
                     if !wait_for_window(index,&released,&stop,deadline) {return;}
                     let result: Result<()> = (|| {
-                        for (event, due_ms) in leaf.events.iter().zip(&leaf.due_ms) {
+                        for (event_index, (event, due_ms)) in leaf.events.iter().zip(&leaf.due_ms).enumerate() {
                             if !accelerated {
                                 let due = started + Duration::from_millis(*due_ms);
                                 loop {
@@ -691,6 +784,7 @@ fn produce(
                                     }
                                 }
                             }
+                            trace.record_now(index as u64, event_index as u64, *due_ms, started);
                             gateway.post_event(&event.event_bytes)?;
                             gateway.assert_event_was_committed(&event.event_bytes)?;
                         }
@@ -860,7 +954,9 @@ mod tests {
             epochs: 1,
             seed: 17,
             wall_time_s: None,
+            pacing_max_lag_ms: None,
             prepare_policy_manifest: None,
+            inspect_schedule: false,
             local_smoke: false,
             e4_local_smoke: false,
             fabric_gateway: "http://127.0.0.1:8080".to_string(),
@@ -909,6 +1005,90 @@ mod tests {
         let released=AtomicUsize::new(0);let stop=AtomicBool::new(false);let started=Instant::now();
         assert!(!wait_for_window(64,&released,&stop,Some(started+Duration::from_millis(15))));
         assert!(stop.load(Ordering::Relaxed));assert!(started.elapsed()<Duration::from_secs(1));
+    }
+
+    #[test]
+    fn offer_trace_sorts_workers_by_schedule_identity() {
+        let trace = OfferTrace::default();
+        trace.record(1, 0, 200, 205);
+        trace.record(0, 1, 100, 110);
+        trace.record(0, 0, 50, 55);
+        assert_eq!(trace.snapshot(), vec![[0, 0, 50, 55], [0, 1, 100, 110], [1, 0, 200, 205]]);
+    }
+
+    #[test]
+    fn offer_timestamp_is_taken_after_trace_lock_wait() {
+        let trace = Arc::new(OfferTrace::default());
+        let held = trace.0.lock().unwrap();
+        let start = Instant::now();
+        let worker_trace = trace.clone();
+        let worker = thread::spawn(move || worker_trace.record_now(0, 0, 0, start));
+        thread::sleep(Duration::from_millis(30));
+        drop(held);
+        worker.join().unwrap();
+        assert!(trace.snapshot()[0][3] >= 20);
+    }
+
+    #[test]
+    fn schedule_hash_matches_cross_language_fixture() {
+        let task = |due_ms| LeafTask { epoch_id: 0, lot_id: 0, shipment_id: 0,
+            shipment_end: false, events: vec![], due_ms, acknowledged_at: None };
+        let tasks = vec![vec![task(vec![10, 20]), task(vec![30])]];
+        assert_eq!(schedule_fingerprint(&tasks).unwrap(),
+            "cc2520974ee603d8b2d773804b22a0333e9f47886b30a80e0d4a64a74a34abec");
+    }
+
+    #[test]
+    fn paced_gateway_simulation_matches_prepared_schedule() {
+        let mut cli = test_cli(Mode::FabricOnly);
+        cli.np = 125;
+        cli.shipment = 16;
+        cli.epoch_s = 3;
+        cli.epochs = 1;
+        cli.seed = 1;
+        let tasks = schedule(&cli).unwrap();
+        assert_eq!(tasks.iter().flatten().map(|task| task.events.len()).sum::<usize>(), 12);
+        assert_eq!(schedule_fingerprint(&tasks).unwrap(),
+            "84a60764cf296eee4565eb8bbfb50e8d6f1eb322addd8619b27eadecf6eb7063");
+    }
+
+    #[test]
+    fn inspect_schedule_summarizes_the_same_prebuilt_workload() {
+        let mut cli = test_cli(Mode::FabricOnly);
+        cli.np = 125;
+        cli.shipment = 16;
+        cli.epoch_s = 3;
+        cli.epochs = 1;
+        cli.seed = 1;
+        let tasks = schedule(&cli).unwrap();
+        let summary = schedule_summary(&cli, &tasks).unwrap();
+        assert_eq!(summary["offeredEvents"], 12);
+        assert_eq!(summary["offeredShipments"], 1);
+        assert_eq!(summary["perEpochEvents"], json!([12]));
+        assert_eq!(summary["scheduleSha256"],
+            "84a60764cf296eee4565eb8bbfb50e8d6f1eb322addd8619b27eadecf6eb7063");
+    }
+
+    #[test]
+    fn formal_preparation_requires_bounded_pacing_limit() {
+        let mut cli = test_cli(Mode::Proposed);
+        cli.prepare_policy_manifest = Some("/tmp/example-policy.json".into());
+        assert!(validate_pacing_configuration(&cli).is_err());
+        cli.pacing_max_lag_ms = Some(cli.epochs * cli.epoch_s * 1000);
+        assert!(validate_pacing_configuration(&cli).is_err());
+        cli.pacing_max_lag_ms = Some(125);
+        assert!(validate_pacing_configuration(&cli).is_ok());
+    }
+
+    #[test]
+    fn split_shipment_uses_one_sample_from_last_acknowledgement() {
+        let base = Instant::now();
+        let mut shipment = ShipmentAcknowledgements::default();
+        assert!(shipment.add(base + Duration::from_millis(20), 64, false).is_none());
+        let (last_ack, count) = shipment.add(base + Duration::from_millis(10), 64, true).unwrap();
+        assert_eq!(last_ack, base + Duration::from_millis(20));
+        assert_eq!(count, 128);
+        assert!(shipment.add(base, 8, false).is_none());
     }
 
 }

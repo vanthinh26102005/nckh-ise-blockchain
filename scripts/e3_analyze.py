@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Strict paired E3 summary; never turns partial/pilot runs into paper claims."""
 import argparse
+import hashlib
 import itertools
 import json
 import math
@@ -11,6 +12,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from e3_run import MODES, mode_order
+from e3_e4_pacing import validate_offer_trace
 from e4_preflight import validate_receipt, validate_receipt_chain, validate_topology_record
 
 
@@ -77,17 +79,31 @@ def metrics(measured, mode):
             raise ValueError("E3 metrics must be finite nonnegative measurements")
     if mode != "fabric-only" and (len(calldata) != len(measured.get("transactions", [])) or len(gas) != len(measured.get("transactions", []))):
         raise ValueError("missing measured E3 gas/calldata samples")
+    if mode != "fabric-only":
+        for receipt, gas_value, calldata_value in zip(measured['transactions'], gas, calldata):
+            if str(receipt.get('gasUsed', '')) != str(int(gas_value)) or gas_value != int(gas_value):
+                raise ValueError('E3 gas sample disagrees with receipt')
+            if type(receipt.get('calldataBytes')) is not int or calldata_value != receipt['calldataBytes']:
+                raise ValueError('E3 calldata sample disagrees with receipt')
     return {
         "throughput_lots_min": shipments * 60 / seconds,
         "throughput_events_s": measured["committed_events"] / seconds,
+        "audit_p25_ms": percentile(audit, 0.25),
         "audit_p50_ms": percentile(audit, 0.5),
+        "audit_p75_ms": percentile(audit, 0.75),
         "audit_p95_ms": percentile(audit, 0.95),
+        "audit_p99_ms": percentile(audit, 0.99),
         "onchain_bytes_per_shipment": None if mode == "fabric-only" else sum(calldata) / shipments,
         "gas_per_shipment": None if mode == "fabric-only" else sum(gas) / shipments,
     }
 
 
-def analyze(records, allow_partial=False):
+def analyze(records, allow_partial=False, *, policy_manifest_bytes=None):
+    catalog = json.loads(policy_manifest_bytes) if policy_manifest_bytes is not None else None
+    if catalog is not None and (not isinstance(catalog, dict) or catalog.get('protocolVersion') != 2
+                                or not isinstance(catalog.get('workloads'), list)):
+        raise ValueError('invalid trusted E3 catalog')
+    catalog_digest = hashlib.sha256(policy_manifest_bytes).hexdigest() if catalog is not None else None
     by_mode = defaultdict(dict)
     statuses = defaultdict(int)
     commits = set()
@@ -155,6 +171,10 @@ def analyze(records, allow_partial=False):
         gates.add(record["gate_transaction_hash"])
         provers.add(record["prover"])
         if measured["status"] == "ok":
+            if not historical and (type(record.get('startUnixNs')) is not int
+                    or type(record.get('endUnixNs')) is not int
+                    or record['startUnixNs'] <= 0 or record['endUnixNs'] <= record['startUnixNs']):
+                raise ValueError('E3 successful cell requires valid execution-order timestamps')
             if not historical and (measured.get("protocolVersion") != 2 or not re.fullmatch(r"(?:0x)?[0-9a-f]{64}", measured.get("workload_digest", ""))):
                 raise ValueError("successful E3 needs policy-v2 actual workload digest")
             if not historical:
@@ -164,11 +184,21 @@ def analyze(records, allow_partial=False):
                     raise ValueError("E3 actual binary source/manifest provenance differs from run metadata")
                 trusted = record.get("trustedWorkload", {})
                 axes = {"seed":seed,"np":125,"shipment":64,"epoch_s":60,"epochs":60}
+                if catalog is not None:
+                    if catalog.get('sourceRevision') != record.get('git_commit'):
+                        raise ValueError('E3 catalog source revision differs from measured revision')
+                    matching = [item for item in catalog['workloads']
+                                if all(item.get(key) == value for key, value in axes.items())]
+                    if (catalog_digest != record.get('registry_manifest_sha256') or len(matching) != 1
+                            or matching[0] != trusted or catalog.get('acceptedPolicies') != record.get('acceptedPolicies')):
+                        raise ValueError('E3 trusted workload does not match the independently supplied catalog')
                 if (any(trusted.get(key)!=value for key,value in axes.items())
                         or trusted.get("offeredEvents") != measured.get("offered_events")
                         or trusted.get("offeredShipments") != measured.get("offered_shipments")
                         or str(trusted.get("digest", "")).removeprefix("0x").lower() != str(measured.get("workload_digest", "")).removeprefix("0x").lower()):
                     raise ValueError("E3 measured counts/digest differ from the prebuilt trusted workload")
+                validate_offer_trace(measured.get('offerTimingMs'), trusted.get('scheduleSha256'),
+                                     trusted['offeredEvents'], 3_600_000, trusted.get('pacingMaxLagMs'))
                 metrics(measured,mode)
             if not historical and mode in ("proposed", "vecro-adapted") and measured.get("verificationKind") != "sp1-groth16":
                 raise ValueError("E3 proof baseline must use real SP1 Groth16")
@@ -179,7 +209,7 @@ def analyze(records, allow_partial=False):
                 raise ValueError(f"E3 {mode} seed {seed} claims success without 60 drained epochs")
             shipments = measured["committed_shipments"]
             if (not 8 <= measured["committed_events"] / shipments <= 64
-                    or len(measured.get("audit_samples", [])) < shipments):
+                    or len(measured.get("audit_samples", [])) != shipments):
                 raise ValueError(f"E3 {mode} seed {seed} has inconsistent shipment/audit counts")
             transactions = measured.get("transactions", [])
             if mode == "fabric-only" and transactions:
@@ -206,21 +236,31 @@ def analyze(records, allow_partial=False):
         raise ValueError("E3 records have different Git commits")
     if len(gates) != 1 or len(provers) != 1:
         raise ValueError("E3 records used different gate receipts or provers")
+    if not allow_partial and not historical and provers != {"cuda"}:
+        raise ValueError("formal E3 requires the CUDA prover")
     if not historical and len(hardware) != 1:
         raise ValueError("paired E3 modes must use the same hardware")
     if not historical and len(registry_manifests) != 1:
         raise ValueError("E3 records used different trusted policy manifests")
     for seed in range(30):
         paired = [by_mode[mode][seed] for mode in MODES if seed in by_mode[mode]]
+        ordered = sorted((record for record in paired if record['measurement']['status'] == 'ok' and record.get('protocolVersion') == 2),
+                         key=lambda record: record['mode_order_index'])
+        if any(left['endUnixNs'] > right['startUnixNs'] for left, right in zip(ordered, ordered[1:])):
+            raise ValueError(f'E3 seed {seed} execution order overlaps or differs from the planned order')
         digests = {record["measurement"].get("workload_digest") for record in paired if record["measurement"].get("workload_digest")}
         if not historical and len(digests) > 1:
             raise ValueError(f"E3 seed {seed} actual workload digests differ across modes")
         offered = {by_mode[mode][seed]["measurement"]["offered_events"]
-                   for mode in MODES if seed in by_mode[mode]}
+                   for mode in MODES if seed in by_mode[mode]
+                   and by_mode[mode][seed]["measurement"].get("offered_events") is not None}
         if len(offered) > 1:
             raise ValueError(f"E3 seed {seed} did not use the same offered workload across modes")
     full = all(set(by_mode[mode]) == set(range(30)) for mode in MODES)
-    successful = full and statuses == {"ok": 120} and not historical
+    if not allow_partial and not historical and catalog is None:
+        raise ValueError('formal E3 requires the independent trusted catalog')
+    successful = (not allow_partial and full and statuses == {"ok": 120}
+                  and not historical and catalog is not None and provers == {"cuda"})
     if not allow_partial and not successful:
         raise ValueError(f"formal E3 needs all 4 modes x 30 successful paired seeds; statuses={dict(statuses)}")
     summary = {"formal": successful, "runs": len(records), "statuses": dict(statuses),
@@ -231,8 +271,8 @@ def analyze(records, allow_partial=False):
         valid = [metrics(by_mode[mode][seed]["measurement"], mode) for seed in sorted(by_mode[mode])
                  if by_mode[mode][seed]["measurement"]["status"] == "ok"]
         summary["modes"][mode] = {"n_ok": len(valid), "metrics": {}}
-        for name in ("throughput_lots_min", "throughput_events_s", "audit_p50_ms",
-                     "audit_p95_ms", "onchain_bytes_per_shipment", "gas_per_shipment"):
+        for name in ("throughput_lots_min", "throughput_events_s", "audit_p25_ms", "audit_p50_ms",
+                     "audit_p75_ms", "audit_p95_ms", "audit_p99_ms", "onchain_bytes_per_shipment", "gas_per_shipment"):
             values = [row[name] for row in valid if row[name] is not None]
             summary["modes"][mode]["metrics"][name] = None if not values else {
                 "mean": statistics.fmean(values), "median": percentile(values, 0.5),
@@ -256,14 +296,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--raw-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--policy-manifest", type=Path, help="independent trusted E3 workload catalog; required for formal analysis")
     parser.add_argument("--allow-partial", action="store_true", help="pilot only; no formal p-values")
     args = parser.parse_args()
+    if args.out.exists() or args.out.resolve().parent == args.raw_dir.resolve():
+        parser.error('output must be new and outside the raw record directory')
     records = [json.loads(path.read_text()) for path in sorted(args.raw_dir.glob("*.json"))]
     if not records:
         parser.error("no E3 raw records found")
-    summary = analyze(records, args.allow_partial)
+    summary = analyze(records, args.allow_partial, policy_manifest_bytes=args.policy_manifest.read_bytes() if args.policy_manifest else None)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(summary, indent=2) + "\n")
+    with args.out.open('x') as output:
+        output.write(json.dumps(summary, indent=2) + "\n")
     print(f"E3 formal={summary['formal']} runs={summary['runs']} -> {args.out}")
 
 

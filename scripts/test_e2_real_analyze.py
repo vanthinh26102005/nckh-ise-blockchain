@@ -2,6 +2,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 import subprocess
 import sys
 from pathlib import Path
@@ -28,7 +29,7 @@ def complete_fixture(seeds=30, lots_per_seed=450):
         "fabricGateway":"http://127.0.0.1:8080","anvilRpc":"http://127.0.0.1:8545","anchorServer":"http://127.0.0.1:8546"}
     rows = [{"kind": "run", "protocolVersion": 2, "policyVersion": 2, "runId": 1,
              "validationKind":"formal",
-             "sourceRevision": "b" * 40, "sourceDirty": False, "mode": "poisson-paced", "lambdaEventsPerMin": 480.0,
+             "sourceRevision": "b" * 40, "sourceDirty": False, "mode": "poisson-paced", "prover": "cuda", "lambdaEventsPerMin": 480.0,
              "durationMin": 60.0, "seeds": seeds, "registry_manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),
              "queueCapacity": 8, "acceptedPolicies": [pair]}, {"kind": "setup", "runId": 1, "policyProgramVKey": manifest["leafProgramVKey"]}]
     rows[0].update(preflight=preflight,computeHost="fixture",sp1SdkVersion="6.3.1",
@@ -38,10 +39,13 @@ def complete_fixture(seeds=30, lots_per_seed=450):
         rows.append({"kind": "seed_plan", "runId": 1, **{key: val for key, val in plan.items() if key != "policy"}})
         rows.append({"kind": "registry", "runId": 1, "seed": seed, **pair})
         for ordinal in range(1, lots_per_seed + 1):
+            tx_hash = "0x" + f"{seed * 1000 + ordinal:064x}"
             rows.append({"kind": "lot", "runId": 1, "seed": seed, "lotId": 1_000_000_000 + seed * 1_000_000 + ordinal,
                          "status": "ok", "eventCount": 64, "fabricAcknowledgementToReceiptMs": float(ordinal),
-                         "transactionHash": "0x" + f"{seed * 1000 + ordinal:064x}", "gasUsed": "100000",
+                         "transactionHash": tx_hash, "gasUsed": "100000",
                          "protocolVersion": 2, "verificationKind": "sp1-groth16", "policyValid": True,
+                         "receipt": {"protocolVersion": 2, "verificationKind": "sp1-groth16", "policyValid": True,
+                                     "status": 1, "transactionHash": tx_hash, "gasUsed": "100000", **pair},
                          "fabricReadback":True, **pair})
         rows.append({"kind": "seed_terminal", "runId": 1, "seed": seed, "status": "complete",
                      "scheduledEvents": lots_per_seed * 64, "scheduledLots": lots_per_seed,
@@ -51,9 +55,30 @@ def complete_fixture(seeds=30, lots_per_seed=450):
                      "queuedLots": lots_per_seed, "receivedLots": lots_per_seed, "provedLots": lots_per_seed,
                      "provedEvents": lots_per_seed * 64, "anchoredLots": lots_per_seed, "anchoredEvents": lots_per_seed * 64,
                      "saturatedLots": 0, "maxQueueDepth": 8, "failure": None, "durationSec": 3601.0,
-                     "producerDurationSec": 3599.1})
+                     "producerDurationSec": 3599.1, "lastOfferedAtMs": 3599000})
     rows.append({"kind": "summary", "runId": 1, "status": "complete"})
     return rows, manifest, raw_manifest
+
+
+def complete_pacing_fixture():
+    rows, manifest, _ = complete_fixture()
+    n = manifest["workloadSeeds"][0]["scheduledEvents"]
+    trace = [[i // 64 + 1, i * 3599000 // (n - 1), i * 3599000 // (n - 1)] for i in range(n)]
+    schedule = [{"ordinal": k + 1, "ingestAtMs": [row[1] for row in trace[k * 64:(k + 1) * 64]]}
+                for k in range(n // 64)]
+    digest = hashlib.sha256(json.dumps(schedule, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+    manifest["pacingMaxLagMs"] = 1000
+    rows[0]["pacingMaxLagMs"] = 1000
+    for item in manifest["workloadSeeds"]:
+        item["scheduleSha256"] = digest
+    for row in rows:
+        if row.get("kind") == "seed_plan":
+            row["scheduleSha256"] = digest
+        elif row.get("kind") == "seed_terminal":
+            row["offeredTimingMs"] = trace
+    raw = json.dumps(manifest).encode()
+    rows[0]["registry_manifest_sha256"] = hashlib.sha256(raw).hexdigest()
+    return rows, manifest, raw
 
 
 def local_fixture():
@@ -82,6 +107,219 @@ def local_fixture():
 
 
 class E2AccountingTests(unittest.TestCase):
+    def test_missing_plan_terminal_cannot_override_trusted_schedule(self):
+        rows, manifest, _ = complete_fixture(seeds=1, lots_per_seed=1)
+        rows = [row for row in rows if row['kind'] != 'seed_plan']
+        manifest['workloadSeeds'][0].update(scheduledLots=2, scheduledEvents=128)
+        raw = json.dumps(manifest).encode()
+        rows[0]['registry_manifest_sha256'] = hashlib.sha256(raw).hexdigest()
+        with self.assertRaisesRegex(ValueError, 'trusted.*schedule'):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                     expected_seeds=1, allow_partial=True)
+
+    def test_setup_failure_retains_trusted_planned_denominator(self):
+        rows, manifest, raw = complete_fixture(seeds=1, lots_per_seed=1)
+        terminal = next(row for row in rows if row['kind'] == 'seed_terminal')
+        for key in ('scheduledLots', 'scheduledEvents', 'offeredLots', 'offeredEvents',
+                    'committedLots', 'committedEvents', 'readbackLots', 'readbackEvents',
+                    'queuedLots', 'receivedLots', 'provedLots', 'provedEvents',
+                    'anchoredLots', 'anchoredEvents', 'saturatedLots'):
+            terminal[key] = 0
+        terminal.update(status='failed', failure='setup failed')
+        rows = [row for row in rows if row['kind'] not in ('setup', 'seed_plan', 'lot', 'registry')]
+        rows[-1].update(status='failed', failureStage='setup')
+        result = analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                          expected_seeds=1, allow_partial=True)
+        self.assertEqual(result['aggregate']['scheduledLots'], 1)
+        self.assertEqual(result['aggregate']['completionRate'], 0.0)
+        self.assertFalse(result['formalComplete'])
+        self.assertTrue(any('setup' in reason for reason in result['nonformalReasons']))
+
+    def test_observed_lots_cannot_exceed_trusted_schedule(self):
+        rows, manifest, _ = complete_fixture(seeds=1, lots_per_seed=2)
+        rows = [row for row in rows if row['kind'] not in ('seed_plan', 'seed_terminal')]
+        manifest['workloadSeeds'][0].update(scheduledLots=1, scheduledEvents=64)
+        raw = json.dumps(manifest).encode()
+        rows[0]['registry_manifest_sha256'] = hashlib.sha256(raw).hexdigest()
+        with self.assertRaisesRegex(ValueError, 'exceed'):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                     expected_seeds=1, allow_partial=True)
+
+    def test_missing_plan_does_not_infer_completion_from_observed_lots(self):
+        rows, manifest, raw = complete_fixture(seeds=1, lots_per_seed=1)
+        rows = [row for row in rows if row['kind'] not in ('seed_plan', 'seed_terminal')]
+        result = analyzer.analyze_records(rows, expected_seeds=1, allow_partial=True)
+        self.assertFalse(result['formalComplete'])
+        self.assertIsNone(result['perSeed']['1']['scheduledLots'])
+        self.assertIsNone(result['perSeed']['1']['completionRate'])
+        self.assertIsNone(result['aggregate']['completionRate'])
+        trusted = analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                           expected_seeds=1, allow_partial=True)
+        self.assertEqual(trusted['perSeed']['1']['scheduledLots'], 1)
+        self.assertEqual(trusted['aggregate']['completionRate'], 1.0)
+        self.assertFalse(trusted['formalComplete'])
+        self.assertIsNone(analyzer.summarize([], 0, 0)['completionRate'])
+        self.assertIsNone(analyzer.summarize([], 0, 0)['saturationRate'])
+
+    def test_cpu_prover_cannot_be_formal_gpu_evidence(self):
+        rows, manifest, raw = complete_pacing_fixture()
+        rows[0]['prover'] = 'cpu'
+        result = analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw, allow_partial=True)
+        self.assertFalse(result['formalComplete'])
+        self.assertTrue(any('CUDA' in reason for reason in result['nonformalReasons']))
+
+    def test_seed_interval_uses_ten_thousand_bootstrap_draws(self):
+        values = {"1": {"medianMs": 1, "p95Ms": None, "p99Ms": None},
+                  "2": {"medianMs": 3, "p95Ms": None, "p99Ms": None}}
+        with patch.object(analyzer.random, "Random") as random_class:
+            random_class.return_value.choices.side_effect = lambda population, k: population
+            result = analyzer.seed_confidence_intervals(values)
+        self.assertEqual(random_class.return_value.choices.call_count, 10_000)
+        self.assertEqual(result["medianMs"], [2, 2])
+
+    def test_receipts_are_consistent_and_not_reused(self):
+        rows, manifest, raw = local_fixture()
+        lot = next(row for row in rows if row.get("kind") == "lot")
+        lot["receipt"]["status"] = 0
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                     expected_seeds=1, allow_partial=True)
+        rows, manifest, raw = complete_fixture(seeds=1, lots_per_seed=2)
+        lots = [row for row in rows if row.get("kind") == "lot"]
+        lots[1]["transactionHash"] = lots[0]["transactionHash"]
+        lots[1]["receipt"]["transactionHash"] = lots[0]["transactionHash"]
+        with self.assertRaisesRegex(ValueError, "transaction.*repeat"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                     expected_seeds=1, allow_partial=True)
+
+    def test_saturation_accounting_requires_complete_paced_workload(self):
+        rows, manifest, raw = complete_pacing_fixture()
+        lot = next(row for row in rows if row.get("kind") == "lot")
+        lot.update(status="failed", failureStage="queue_saturated", error="full")
+        terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
+        terminal.update(status="partial", anchoredLots=449, anchoredEvents=449 * 64,
+                        provedLots=449, provedEvents=449 * 64, queuedLots=449,
+                        receivedLots=449, saturatedLots=1)
+        rows[-1]["status"] = "partial"
+        result = analyzer.analyze_records(rows, policy_manifest=manifest,
+                                          policy_manifest_bytes=raw, allow_partial=True)
+        self.assertFalse(result["formalComplete"])
+        self.assertTrue(result["saturationAccountingComplete"])
+        trace = terminal.pop("offeredTimingMs")
+        result = analyzer.analyze_records(rows, policy_manifest=manifest,
+                                          policy_manifest_bytes=raw, allow_partial=True)
+        self.assertFalse(result["saturationAccountingComplete"])
+        terminal["offeredTimingMs"] = trace
+        lot["failureStage"] = "anchor"
+        terminal["saturatedLots"] = 0
+        result = analyzer.analyze_records(rows, policy_manifest=manifest,
+                                          policy_manifest_bytes=raw, allow_partial=True)
+        self.assertFalse(result["saturationAccountingComplete"])
+
+    def test_formal_lot_ids_match_trusted_schedule_ordinals(self):
+        rows, manifest, raw = complete_pacing_fixture()
+        lot = next(row for row in rows if row.get("kind") == "lot")
+        lot["lotId"] += 500_000
+        with self.assertRaisesRegex(ValueError, "schedule.*lot|lot.*schedule"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
+
+    def test_formal_run_without_offer_trace_cannot_be_formal(self):
+        rows, manifest, raw = complete_fixture()
+        with self.assertRaisesRegex(ValueError, "pacing"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
+
+    def test_late_offer_within_horizon_cannot_be_formal(self):
+        rows, manifest, raw = complete_pacing_fixture()
+        terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
+        terminal["offeredTimingMs"] = [[ordinal, due, max(actual, 1500)]
+                                       for ordinal, due, actual in terminal["offeredTimingMs"]]
+        with self.assertRaisesRegex(ValueError, "pacing"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
+
+    def test_offer_at_exclusive_horizon_cannot_be_formal(self):
+        rows, manifest, raw = complete_pacing_fixture()
+        terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
+        trace = [item.copy() for item in terminal["offeredTimingMs"]]
+        trace[-1][2] = 3_600_000
+        terminal["offeredTimingMs"] = trace
+        terminal["lastOfferedAtMs"] = 3_600_000
+        with self.assertRaisesRegex(ValueError, "pacing"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
+
+    def test_uncommitted_pacing_threshold_cannot_be_formal(self):
+        rows, manifest, raw = complete_pacing_fixture()
+        rows[0]["pacingMaxLagMs"] = 500
+        with self.assertRaisesRegex(ValueError, "pacing"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
+
+    def test_early_offer_cannot_be_formal(self):
+        rows, manifest, raw = complete_pacing_fixture()
+        terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
+        trace = [item.copy() for item in terminal["offeredTimingMs"]]
+        trace[1][2] -= 1
+        terminal["offeredTimingMs"] = trace
+        with self.assertRaisesRegex(ValueError, "pacing"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
+
+    def test_invalid_lag_limit_cannot_be_formal(self):
+        rows, manifest, raw = complete_pacing_fixture()
+        rows[0]["pacingMaxLagMs"] = True
+        with self.assertRaisesRegex(ValueError, "pacing"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
+    def test_actual_offer_trace_reports_lateness(self):
+        rows, manifest, raw = local_fixture()
+        terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
+        terminal["offeredTimingMs"] = [[1, i, i] for i in range(8)] + [[1, 8, 500]]
+        terminal["lastOfferedAtMs"] = 500
+        schedule = [{"ingestAtMs": list(range(9)), "ordinal": 1}]
+        digest = hashlib.sha256(json.dumps(schedule, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+        next(row for row in rows if row.get("kind") == "seed_plan")["scheduleSha256"] = digest
+        manifest["workloadSeeds"][0]["scheduleSha256"] = digest
+        raw = json.dumps(manifest).encode()
+        rows[0]["registry_manifest_sha256"] = hashlib.sha256(raw).hexdigest()
+        result = analyzer.analyze_records(rows, policy_manifest=manifest,
+                                          policy_manifest_bytes=raw, expected_seeds=1, allow_partial=True)
+        self.assertEqual(result["perSeed"]["1"]["pacing"]["maxOfferLagMs"], 492)
+
+    def test_actual_offer_trace_must_match_offer_count(self):
+        rows, manifest, raw = local_fixture()
+        terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
+        terminal["offeredTimingMs"] = [[0, 0]]
+        with self.assertRaisesRegex(ValueError, "offer timing"):
+            analyzer.analyze_records(rows, policy_manifest=manifest,
+                                     policy_manifest_bytes=raw, expected_seeds=1, allow_partial=True)
+
+    def test_offer_trace_must_match_trusted_schedule(self):
+        rows, manifest, raw = local_fixture()
+        terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
+        terminal["offeredTimingMs"] = [[1, i, i] for i in range(9)]
+        terminal["lastOfferedAtMs"] = 8
+        with self.assertRaisesRegex(ValueError, "offer timing.*schedule"):
+            analyzer.analyze_records(rows, policy_manifest=manifest,
+                                     policy_manifest_bytes=raw, expected_seeds=1, allow_partial=True)
+    def test_event_offered_after_workload_horizon_cannot_be_formal(self):
+        rows, manifest, raw = complete_fixture()
+        for row in rows:
+            if row.get("kind") == "seed_terminal":
+                row["lastOfferedAtMs"] = 36000000
+        with self.assertRaisesRegex(ValueError, "pacing"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
+
+    def test_missing_actual_offer_time_cannot_be_formal(self):
+        rows, manifest, raw = complete_fixture()
+        for row in rows:
+            if row.get("kind") == "seed_terminal":
+                row.pop("lastOfferedAtMs")
+        with self.assertRaisesRegex(ValueError, "pacing"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
+
+    def test_post_offer_work_may_finish_after_workload_horizon(self):
+        rows, manifest, raw = complete_pacing_fixture()
+        for row in rows:
+            if row.get("kind") == "seed_terminal":
+                row["producerDurationSec"] = 36000.0
+        result = analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
+        self.assertTrue(result["formalComplete"])
     def test_local_cpu_smoke_passes_only_local_gate(self):
         rows, manifest, raw = local_fixture()
         result = analyzer.analyze_records(rows, policy_manifest=manifest,
@@ -115,13 +353,14 @@ class E2AccountingTests(unittest.TestCase):
                                      policy_manifest_bytes=raw, expected_seeds=1, allow_partial=True)
 
     def test_complete_formal_run_reports_p99_and_seed_bootstrap_interval(self):
-        rows, manifest, raw = complete_fixture()
+        rows, manifest, raw = complete_pacing_fixture()
         result = analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
         self.assertEqual(result.get("evidenceClass"), "formal")
         self.assertEqual(result["aggregate"]["completionRate"], 1.0)
         self.assertEqual(result["aggregate"]["p99Ms"], 446.0)
         self.assertEqual(result["perSeed"]["1"]["p99Ms"], 445.51)
         self.assertEqual(result["seedStatisticCI95Ms"]["medianMs"], [225.5, 225.5])
+        self.assertIn("10000 percentile bootstrap", result["confidenceIntervalMethod"])
 
     def test_failed_and_saturated_lots_remain_in_completion_denominator(self):
         rows, manifest, raw = complete_fixture(seeds=1, lots_per_seed=2)

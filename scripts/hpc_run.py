@@ -26,9 +26,9 @@ def step(argv, stdout=None):
 def validate_inputs(c, phase, revision):
     required = {
         'gate': (), 'e1': (), 'prepare': ('gate', 'policy_manifest'),
-        'preflight': ('gate', 'policy_manifest'), 'e2-pilot': ('gate',),
+        'preflight': ('gate', 'policy_manifest'), 'e2-pilot': ('gate',), 'e2-paced-pilot': ('gate',),
         'e2': ('gate', 'pilot_report'), 'e3': ('gate', 'policy_manifest'),
-        'e4': ('gate', 'policy_manifest', 'preflight'),
+        'e4': ('gate', 'policy_manifest'),
     }[phase]
     native = c.get('container_runtime') == 'native'
     if native:
@@ -40,7 +40,7 @@ def validate_inputs(c, phase, revision):
     if not native and phase != 'e1' and (not isinstance(c.get('anvil_image'), str)
                           or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:@/-]+', c['anvil_image'])):
         raise ValueError('anvil_image must be an explicit prepared Docker image reference')
-    if phase in ('preflight', 'e2-pilot', 'e2', 'e3', 'e4') and c.get('prover') != 'cuda':
+    if phase in ('preflight', 'e2-pilot', 'e2-paced-pilot', 'e2', 'e3', 'e4') and c.get('prover') != 'cuda':
         raise ValueError('HPC measurement phases require explicit CUDA, not a CPU default')
     if c.get('prover') == 'cuda' and phase != 'e1' and not c.get('gres'):
         raise ValueError('CUDA job requires verified GPU GRES')
@@ -62,6 +62,8 @@ def validate_inputs(c, phase, revision):
             raise ValueError('a matching real proof/receipt/tamper gate is required')
         if 'policy_manifest' in required:
             policy = json.loads(Path(c['policy_manifest']).read_text())
+            if policy.get('sourceRevision') != revision:
+                raise ValueError('catalog source revision differs from the requested job')
             if (policy.get('leafVKeyDigest') != gate.get('policyProgramVKeyDigest')
                     or policy.get('aggregateVKeyDigest') != gate.get('aggregateProgramVKeyDigest')
                     or policy.get('aggregateProgramVKey') != gate.get('aggregateProgramVKey')):
@@ -76,10 +78,18 @@ def validate_inputs(c, phase, revision):
     if 'pilot_report' in required:
         value = json.loads(Path(c['pilot_report']).read_text())
         run = value.get('run', {})
+        paced_pilot = (run.get('mode') == 'poisson-paced'
+                       and type(c.get('pacing_max_lag_ms')) is int
+                       and 0 <= c['pacing_max_lag_ms'] < 60_000
+                       and run.get('pacingMaxLagMs') == c['pacing_max_lag_ms']
+                       and value.get('formalComplete') is False
+                       and value.get('evidenceClass') == 'nonformal-partial'
+                       and value.get('nonformalReasons') == [
+                           'formal workload requires 480 events/min, 60 minutes and exactly 30 seeds'])
         if (c.get('pilot_reviewed') is not True or value.get('run', {}).get('sourceRevision') != revision
                 or value.get('run', {}).get('computeHost') != c['compute_host']
                 or run.get('prover') != 'cuda' or run.get('sourceDirty') is not False
-                or run.get('mode') != 'accelerated-pilot' or run.get('durationMin') != 1
+                or (run.get('mode') != 'accelerated-pilot' and not paced_pilot) or run.get('durationMin') != 1
                 or run.get('seeds') != 1 or run.get('lambdaEventsPerMin') != 480
                 or value.get('aggregate', {}).get('anchoredLots', 0) < 1):
             raise ValueError('review a real same-source/host GPU pilot before the formal E2 job')
@@ -151,6 +161,10 @@ def plan(c, phase, out, revision):
         for index, axes in enumerate(workloads):
             dest = out / f'workload-{index}-policy.json'
             args = [cell, '--prover', prover, '--prepare-policy-manifest', dest]
+            lag = c.get('pacing_max_lag_ms')
+            if type(lag) is not int or not 0 <= lag < axes['epoch_s'] * axes['epochs'] * 1000:
+                raise ValueError('E3/E4 preparation requires a predeclared pacing_max_lag_ms within every workload horizon')
+            args += ['--pacing-max-lag-ms', lag]
             for key, value in axes.items():
                 args += ['--' + key.replace('_', '-'), value]
             prepare.append(step(args))
@@ -166,12 +180,17 @@ def plan(c, phase, out, revision):
                          '--out', out / 'ab-preflight.json', '--epoch-base', epoch, '--git-commit', revision,
                          '--policy-manifest', policy, *gateway_args,
                          *anvil_args])]
-    elif phase in ('e2-pilot', 'e2'):
+    elif phase in ('e2-pilot', 'e2-paced-pilot', 'e2'):
         binary = BIN + 'e2_real_benchmark'
         policy = str(out / 'e2-policy.json')  # Never merge away E2 runId/workloadSeeds.
-        duration, seeds = (1, 1) if phase == 'e2-pilot' else (60, 30)
+        duration, seeds = (60, 30) if phase == 'e2' else (1, 1)
         axes = ['--prover', prover, '--lambda-events-per-min', 480, '--duration-min', duration,
                 '--seeds', seeds, '--run-id', epoch]
+        if phase in ('e2', 'e2-paced-pilot'):
+            limit = c.get('pacing_max_lag_ms')
+            if type(limit) is not int or not 0 <= limit < duration * 60_000:
+                raise ValueError('paced E2 requires a predeclared pacing_max_lag_ms within the workload horizon')
+            axes += ['--pacing-max-lag-ms', limit]
         prepare = [step([binary, *axes, '--prepare-policy-manifest', policy])]
         measure = [step(['python3', 'scripts/e2_preflight.py', '--out', out / 'e2-preflight.json',
                          '--source-revision', revision, *gateway_args, *anchor_args, *anvil_args]),
@@ -180,7 +199,7 @@ def plan(c, phase, out, revision):
                         + (['--accelerated'] if phase == 'e2-pilot' else [])),
                    step(['python3', 'scripts/e2_real_analyze.py', '--raw', out / 'e2-raw.jsonl',
                          '--policy-manifest', policy, '--out', out / 'e2-analysis.json', '--expected-seeds', seeds]
-                        + (['--allow-partial'] if phase == 'e2-pilot' else []))]
+                        + (['--allow-partial'] if phase != 'e2' else []))]
     elif phase == 'e3':
         seed, mode = c.get('e3_seed'), c.get('e3_mode')
         if type(seed) is not int or not 0 <= seed < 30 or mode not in mode_order(seed):
@@ -195,9 +214,11 @@ def plan(c, phase, out, revision):
         if phase4 not in PHASES or type(index) is not int or not 0 <= index < (80 if phase4 == 'screening' else 270):
             raise ValueError('choose one planned E4 phase/index (80 screening / 270 confirmation)')
         prepare = [step(['python3', 'scripts/e4_plan.py', '--phase', 'all', '--out', out / 'e4-plan.csv'])]
-        measure = [step(['python3', 'scripts/e4_run.py', '--plan', out / 'e4-plan.csv', '--phase', phase4,
+        measure = [step(['python3', 'scripts/e2_preflight.py', '--out', out / 'e4-preflight.json',
+                         '--source-revision', revision, *gateway_args, *anchor_args, *anvil_args]),
+                   step(['python3', 'scripts/e4_run.py', '--plan', out / 'e4-plan.csv', '--phase', phase4,
                          '--plan-index', index, '--executor', 'real-e3', '--real-binary', cell, '--prover', prover,
-                         '--e3-gate-manifest', c['gate'], '--preflight-ab', c['preflight'],
+                         '--e3-gate-manifest', c['gate'], '--runtime-preflight', out / 'e4-preflight.json',
                          '--policy-manifest', policy, '--wall-time-s', wall, '--git-commit', revision,
                          '--created-at', datetime.now(timezone.utc).isoformat(), '--command', 'hpc_run.py e4 single-cell',
                          '--out', out / 'raw.jsonl', '--manifest-out', out / 'manifest.json',
@@ -218,10 +239,32 @@ def run_step(value, env):
         subprocess.run(value['argv'], cwd=REPO, env=env, check=True)
 
 
+def run_measurements(commands, env, phase):
+    for index, command in enumerate(commands):
+        try:
+            run_step(command, env)
+        except subprocess.CalledProcessError:
+            argv = command['argv']
+            if (phase in ('e2-pilot', 'e2-paced-pilot', 'e2')
+                    and argv[0].endswith('/e2_real_benchmark') and '--out' in argv
+                    and Path(argv[argv.index('--out') + 1]).is_file()
+                    and index + 1 < len(commands)):
+                analysis = commands[index + 1]['argv'].copy()
+                if analysis[:2] == ['python3', 'scripts/e2_real_analyze.py']:
+                    analysis[analysis.index('--out') + 1] = str(Path(analysis[analysis.index('--out') + 1]).with_name('e2-analysis-partial.json'))
+                    if '--allow-partial' not in analysis:
+                        analysis.append('--allow-partial')
+                    try:
+                        run_step(step(analysis), env)
+                    except (OSError, subprocess.CalledProcessError) as error:
+                        print(f'partial E2 analysis failed: {error}', flush=True)
+            raise
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config', type=Path, required=True)
-    p.add_argument('--phase', choices=('gate', 'prepare', 'preflight', 'e1', 'e2-pilot', 'e2', 'e3', 'e4'), required=True)
+    p.add_argument('--phase', choices=('gate', 'prepare', 'preflight', 'e1', 'e2-pilot', 'e2-paced-pilot', 'e2', 'e3', 'e4'), required=True)
     p.add_argument('--execute', action='store_true')
     a = p.parse_args()
     c = json.loads(a.config.read_text())
@@ -256,7 +299,7 @@ def main():
             if native:
                 from native_topology import running_stack
                 env.update(owned.enter_context(running_stack(REPO, runtime, Path(c['native_tools']).resolve(), revision,
-                    policy_manifest=Path(value['policy_manifest']) if a.phase in ('e2-pilot', 'e2', 'e3', 'e4') else None)))
+                    policy_manifest=Path(value['policy_manifest']) if a.phase in ('e2-pilot', 'e2-paced-pilot', 'e2', 'e3', 'e4') else None)))
             else:
                 env['ANVIL_IMAGE'] = c['anvil_image']
                 run_step(step(['docker', 'image', 'inspect', c['anvil_image']], out / 'anvil-image.json'), env)
@@ -269,8 +312,7 @@ def main():
                           namespace=f'e3-{c["e3_seed"]}-{c["e3_mode"]}', order=mode_order(c['e3_seed']).index(c['e3_mode']))
             with (out / 'isolation.json').open('x') as stream:
                 json.dump(record, stream)
-        for command in value['measure']:
-            run_step(command, env)
+        run_measurements(value['measure'], env, a.phase)
         if a.phase == 'e2-pilot':
             report = json.loads((out / 'e2-analysis.json').read_text())
             if report['aggregate']['anchoredLots'] < 1:

@@ -19,13 +19,16 @@ Seeds-per-cell (1 screening / 10 confirmation) and the exactly-4-epochs rule are
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import re
 import statistics
 from collections import defaultdict
 from pathlib import Path
+from e3_e4_pacing import validate_offer_trace
 from e4_preflight import validate_preflight, validate_receipt, validate_receipt_chain, validate_topology_record
+from e2_preflight import validate_record as validate_runtime_preflight
 from e4_plan import PHASES, generate_rows
 
 EPOCHS_TARGET = 4
@@ -98,6 +101,10 @@ def aggregate_cells(records):
             "aggregate_p95_ms": mean_or_none([r["aggregate_proving_ms"]["p95"] for r in runs]),
             "audit_p50_ms": mean_or_none([r["audit_latency_ms"]["p50"] for r in runs]),
             "audit_p95_ms": mean_or_none([r["audit_latency_ms"]["p95"] for r in runs]),
+            "audit_p99_ms": mean_or_none([r["audit_latency_ms"]["p99"] for r in runs]),
+            "audit_p50_ok_ms": mean_or_none([r["audit_latency_ms"]["p50"] for r in ok_runs]),
+            "audit_p95_ok_ms": mean_or_none([r["audit_latency_ms"]["p95"] for r in ok_runs]),
+            "audit_p99_ok_ms": mean_or_none([r["audit_latency_ms"]["p99"] for r in ok_runs]),
             "gas_mean": mean_or_none([r["gas_used"]["mean"] for r in runs]),
             "calldata_bytes_mean": mean_or_none([r["calldata_bytes"]["mean"] for r in runs]),
             **{f"{name}_{statistic}": reducer([metric(r) for r in runs if metric(r) is not None])
@@ -114,7 +121,8 @@ def aggregate_cells(records):
     return cells
 
 
-def validate(records, manifest, cells, require_real, require_single_host, plan_rows=None, allow_partial=False):
+def validate(records, manifest, cells, require_real, require_single_host, plan_rows=None, allow_partial=False,
+             policy_manifest_bytes=None):
     errors = []
     warnings = []
 
@@ -124,8 +132,10 @@ def validate(records, manifest, cells, require_real, require_single_host, plan_r
         errors.append("local smoke evidence cannot enter the formal E4 sweep")
     if require_real and executors != {"real-e3"}:
         errors.append(f"--require-real set but executor(s) = {sorted(executors)}; mock is not E4 evidence.")
-    if require_real and (manifest.get("e3_gate_passed") is not True or not manifest.get("preflight_ab")):
-        errors.append("real E4 requires a passed E3 gate and measured CPU/GPU preflight")
+    if require_real and manifest.get("e3_gate_passed") is not True:
+        errors.append("real E4 requires a passed E3 gate")
+    if require_real and manifest.get('topology', {}).get('prover') != 'cuda':
+        errors.append('real E4 requires CUDA prover')
     if "mock" in executors:
         warnings.append("Data contains mock-executor runs (harness self-test, NOT E4 evidence).")
 
@@ -134,24 +144,39 @@ def validate(records, manifest, cells, require_real, require_single_host, plan_r
         (errors if require_single_host or require_real else warnings).append(msg)
 
     if require_real:
+        if policy_manifest_bytes is None:
+            errors.append('formal E4 requires the independent trusted catalog')
+        else:
+            try:
+                catalog = json.loads(policy_manifest_bytes)
+                if isinstance(catalog, dict) and catalog.get('sourceRevision') != manifest.get('software', {}).get('git_commit'):
+                    raise ValueError('catalog source revision differs from measured revision')
+                if (not isinstance(catalog, dict) or catalog.get('protocolVersion') != 2
+                        or hashlib.sha256(policy_manifest_bytes).hexdigest() != manifest.get('registry_manifest_sha256')
+                        or catalog.get('workloads') != manifest.get('trustedWorkloads')
+                        or catalog.get('acceptedPolicies') != manifest.get('acceptedPolicies')):
+                    raise ValueError('catalog hash or contents differ from E4 manifest')
+            except (ValueError, TypeError) as error:
+                errors.append(f'independent trusted catalog invalid: {error}')
         if plan_rows is None:
             (warnings if allow_partial else errors).append("predefined plan coverage is missing; partial reports are nonformal")
         if manifest.get("protocolVersion") != 2 or manifest.get("verificationKind") != "sp1-groth16":
             errors.append("formal E4 requires policy-v2 real SP1 Groth16 manifest; historical records remain historical")
         if not re.fullmatch(r"[0-9a-f]{64}", manifest.get("registry_manifest_sha256", "")) or not manifest.get("acceptedPolicies"):
             errors.append("formal E4 requires trusted registry manifest provenance")
-        try:
-            validate_preflight(manifest.get("preflight_ab") or {})
-            topology = (manifest.get('preflight_ab') or {}).get('topologyEvidence', {})
-            if topology.get('runtime') == 'native':
-                validate_topology_record(topology, manifest.get('software', {}).get('git_commit'),
-                                         manifest.get('hardware', {}).get('hostname'))
-        except ValueError as error:
-            errors.append(str(error))
-        if manifest.get("hardware") != (manifest.get("preflight_ab") or {}).get("hardware"):
-            errors.append("formal E4 hardware must match CPU/GPU preflight")
-        if manifest.get("registry_manifest_sha256") != (manifest.get("preflight_ab") or {}).get("registry_manifest_sha256"):
-            errors.append("E4 preflight used a different trusted registry manifest")
+        if manifest.get('preflight_ab'):
+            try:
+                validate_preflight(manifest['preflight_ab'])
+                topology = manifest['preflight_ab'].get('topologyEvidence', {})
+                if topology.get('runtime') == 'native':
+                    validate_topology_record(topology, manifest.get('software', {}).get('git_commit'),
+                                             manifest.get('hardware', {}).get('hostname'))
+            except ValueError as error:
+                errors.append(str(error))
+            if manifest.get('hardware') != manifest['preflight_ab'].get('hardware'):
+                errors.append('formal E4 hardware must match CPU/GPU preflight')
+            if manifest.get('registry_manifest_sha256') != manifest['preflight_ab'].get('registry_manifest_sha256'):
+                errors.append('E4 preflight used a different trusted registry manifest')
         if plan_rows is not None:
             phase = manifest.get("phase")
             canonical = list(generate_rows({phase: PHASES[phase]})) if phase in PHASES else []
@@ -185,6 +210,23 @@ def validate(records, manifest, cells, require_real, require_single_host, plan_r
     receipt_hashes = set()
     # Exactly-4-epochs rule for cells claiming ok.
     for r in records:
+        if require_real and not manifest.get('preflight_ab'):
+            try:
+                readiness = validate_runtime_preflight(r.get('runtimePreflight') or {})
+                allocation = r.get('gpuAllocation') or {}
+                visible = allocation.get('cudaVisibleDevices')
+                if (not isinstance(visible, str) or not visible.strip() or visible.strip() == '-1'
+                        or not isinstance(allocation.get('slurmJobId'), str) or not allocation['slurmJobId'].isdigit()
+                        or allocation.get('slurmJobId') != readiness['topology'].get('jobId')):
+                    raise ValueError('GPU allocation or CUDA visibility differs from the topology job')
+                if (readiness['sourceRevision'] != manifest.get('software', {}).get('git_commit')
+                        or readiness['hardware'] != manifest.get('hardware')
+                        or readiness['topology'] != r.get('topologyEvidence')
+                        or readiness['software']['sp1_version'] != manifest.get('software', {}).get('sp1_version')
+                        or readiness['topology']['anvilClientVersion'] != manifest.get('software', {}).get('anvil_version')):
+                    raise ValueError('source, software, hardware or allocation topology differs')
+            except (ValueError, KeyError, TypeError) as error:
+                errors.append(f"{r['run_id']}: runtime preflight invalid: {error}")
         if r["status"] not in ("ok", "censored", "saturated"):
             errors.append(f"unknown E4 status: {r['status']}")
         planned = planned_by_id.get(r["run_id"])
@@ -201,7 +243,7 @@ def validate(records, manifest, cells, require_real, require_single_host, plan_r
                                          manifest.get('hardware', {}).get('hostname'))
             except ValueError as error:
                 errors.append(str(error))
-        if require_real and r["status"] == "ok":
+        if require_real:
             expected_revision=manifest.get("software",{}).get("git_commit")
             if (not re.fullmatch(r"[0-9a-f]{40}",str(expected_revision or "")) or r.get("sourceRevision")!=expected_revision
                     or r.get("registryManifestSHA256")!=manifest.get("registry_manifest_sha256")):
@@ -213,8 +255,17 @@ def validate(records, manifest, cells, require_real, require_single_host, plan_r
                     or trusted.get("offeredShipments")!=r.get("offered_shipments")
                     or str(trusted.get("digest","")).removeprefix("0x").lower()!=str(r.get("workload_digest","")).removeprefix("0x").lower()):
                 errors.append(f"E4 actual workload differs from trusted planned configuration: {r['run_id']}")
+        if require_real:
+            try:
+                validate_offer_trace(r.get('offerTimingMs'), trusted.get('scheduleSha256'),
+                                     trusted.get('offeredEvents'), r['epoch_s'] * EPOCHS_TARGET * 1000,
+                                     trusted.get('pacingMaxLagMs'))
+            except (ValueError, TypeError) as error:
+                (errors if r['status'] == 'ok' else warnings).append(f"{r['run_id']}: pacing unverified: {error}")
+        if require_real and r["status"] == "ok":
             if r.get("protocolVersion") != 2 or r.get("verificationKind") != "sp1-groth16" or not re.fullmatch(r"(?:0x)?[0-9a-f]{64}", r.get("workload_digest", "")):
                 errors.append(f"E4 successful run needs policy-v2 proof and actual workload digest: {r['run_id']}")
+        if require_real:
             for tx in r.get("transactions", []):
                 try:
                     validate_receipt(tx)
@@ -240,9 +291,24 @@ def validate(records, manifest, cells, require_real, require_single_host, plan_r
         if require_real and len(r.get("transactions", [])) != r.get("epochs_completed"):
             errors.append(f"Run {r['run_id']}: missing Anvil receipt for a completed epoch")
         if require_real and r["status"] == "ok":
+            if r.get('audit_latency_ms', {}).get('count') != r.get('committed_shipments'):
+                errors.append(f"{r['run_id']}: inconsistent shipment/audit sample count")
             for name in ("gas_used", "calldata_bytes"):
                 if r.get(name, {}).get("count") != r.get("epochs_completed") or not r.get(name, {}).get("sum"):
                     errors.append(f"{r['run_id']}: missing measured {name} samples")
+        if require_real:
+            for name, field in (("gas_used", "gasUsed"), ("calldata_bytes", "calldataBytes")):
+                try:
+                    values = [int(tx[field]) for tx in r.get('transactions', [])]
+                    if any(isinstance(tx[field], bool) or str(value) != str(tx[field]) or value < 0
+                           for tx, value in zip(r.get('transactions', []), values)):
+                        raise ValueError('invalid value')
+                    expected_sum = sum(values) if values else None
+                    if r.get(name, {}).get('count') != len(values) or r.get(name, {}).get('sum') != expected_sum:
+                        raise ValueError('sum differs')
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    errors.append(f"{r['run_id']}: {name} sum disagrees with receipts")
+        if require_real and r["status"] == "ok":
             if not isinstance(r.get("elapsed_s"),(int,float)) or not math.isfinite(r["elapsed_s"]) or r["elapsed_s"] <= 0:
                 errors.append(f"{r['run_id']}: missing measured elapsed time")
 
@@ -255,7 +321,8 @@ def write_summary_csv(cells, path):
         "n_ok", "n_saturated", "n_censored",
         "throughput_eps_mean", "throughput_eps_ok_mean", "completion_rate_mean",
         "leaf_p50_ms", "leaf_p95_ms", "aggregate_p50_ms", "aggregate_p95_ms",
-        "audit_p50_ms", "audit_p95_ms", "gas_mean", "calldata_bytes_mean",
+        "audit_p50_ms", "audit_p95_ms", "audit_p99_ms",
+        "audit_p50_ok_ms", "audit_p95_ok_ms", "audit_p99_ok_ms", "gas_mean", "calldata_bytes_mean",
     ]
     fields += [key for key in (cells[0] if cells else {}) if key.endswith(("_median", "_q25", "_q75", "_rate")) and key not in fields]
     with Path(path).open("w", newline="") as f:
@@ -394,7 +461,7 @@ def write_figure2(policy_rows, path):
     shipments = sorted({row["shipment"] for row in policy_rows})
     colors = ["blue", "red", "teal", "orange"]
     lines = [r"\documentclass[tikz,border=4pt]{standalone}", r"\usepackage{pgfplots}", r"\pgfplotsset{compat=1.18}", r"\begin{document}", r"\begin{tikzpicture}"]
-    panels = [("a", "throughput_shipments_min_median", "Throughput (shipments/min)", "completion_rate_median", "Completion rate", "0cm"),
+    panels = [("a", "throughput_shipments_min_median", "Throughput (shipments/min)", "completion_rate_median", "Committed / scheduled events", "0cm"),
               ("b", "gas_per_shipment_median", "Gas/shipment", "calldata_bytes_per_shipment_median", "Calldata (bytes/shipment)", "9cm")]
     for label, left, left_unit, right, right_unit, offset in panels:
         for side, metric, unit in [("left", left, left_unit), ("right", right, right_unit)]:
@@ -415,7 +482,7 @@ def write_figure2(policy_rows, path):
                 if side == "left":
                     lines.append(r"\addlegendentry{" + f"epoch {epoch}s" + "}")
             lines.append(r"\end{axis}")
-    lines += [r"\node[anchor=north,font=\scriptsize] at (3.5,-2) {Solid: throughput/gas; dashed: completion/calldata.};", r"\end{tikzpicture}", r"\end{document}"]
+    lines += [r"\node[anchor=north,font=\scriptsize] at (3.5,-3.2) {Solid: throughput/gas; dashed: completion/calldata.};", r"\end{tikzpicture}", r"\end{document}"]
     Path(path).write_text("\n".join(lines) + "\n")
 
 def write_report(cells, records, manifest, errors, warnings, policy_rows, path, formal=False):
@@ -439,8 +506,10 @@ def write_report(cells, records, manifest, errors, warnings, policy_rows, path, 
         f"- **E3 gate passed**: {manifest.get('e3_gate_passed')}",
         f"- **Protocol**: {manifest.get('protocolVersion', 'historical')} · verifier: {manifest.get('verificationKind', 'unverified')}",
         f"- **Completion / saturation / censoring**: {n_ok / total_runs:.3f} / {n_sat / total_runs:.3f} / {n_cen / total_runs:.3f}",
-        "- Per-cell median and IQR columns retain incomplete runs with known metrics; missing metrics remain N/A.",
-        "- Figure 2 uses shipments/min, completion fraction, gas/shipment and bytes/shipment on separate y axes. Policy rows summarize cell medians across producer counts.",
+        "- Each per-cell metric summarizes only runs with a known value, including incomplete runs when available; missing values are not zero, and an aggregate with no known values is N/A.",
+        "- Completion is committed events divided by scheduled events, including scheduled events not offered before a cut; pacing warnings identify runs whose actual offer stream is unverified.",
+        "- Audit percentiles are averaged per-run percentiles; `_ok` columns use complete runs only, and other audit columns include observed partial-run samples.",
+        "- Figure 2 uses shipments/min, completion fraction, gas/shipment and bytes/shipment on separate y axes. Policy rows summarize available cell medians across producer counts without weighting by run count.",
         "",
     ]
 
@@ -486,6 +555,7 @@ def main():
     parser = argparse.ArgumentParser(description="E4 scalability analysis")
     parser.add_argument("--raw", type=Path, required=True, help="Raw JSONL from e4_run.py")
     parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--policy-manifest", type=Path, help="independent trusted workload catalog; required for real E4 analysis")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--require-real", action="store_true",
                         help="Reject mock-executor data (mock is not E4 evidence).")
@@ -495,6 +565,8 @@ def main():
     parser.add_argument("--allow-partial", action="store_true", help="Pilot only; skip full committed-plan check.")
     args = parser.parse_args()
 
+    if args.out_dir.exists() and (not args.out_dir.is_dir() or any(args.out_dir.iterdir())):
+        parser.error('output directory must be new or empty; existing reports are preserved')
     args.out_dir.mkdir(parents=True, exist_ok=True)
     records = read_jsonl(args.raw)
     if not records:
@@ -509,7 +581,8 @@ def main():
             raise SystemExit(f"Committed E4 plan is missing: {plan_path}")
         with plan_path.open(newline="") as f:
             plan_rows = list(csv.DictReader(f))
-    errors, warnings = validate(records, manifest, cells, args.require_real, args.require_single_host, plan_rows, args.allow_partial)
+    errors, warnings = validate(records, manifest, cells, args.require_real, args.require_single_host, plan_rows,
+                                args.allow_partial, args.policy_manifest.read_bytes() if args.policy_manifest else None)
     formal = args.require_real and not args.allow_partial and not errors and not warnings
     (args.out_dir / "analysis_status.json").write_text(json.dumps({"evidenceClass": "formal" if formal else "nonformal-partial",
         "fullPlanChecked": plan_rows is not None, "validationErrors": errors, "warnings": warnings}, indent=2) + "\n")
@@ -521,10 +594,10 @@ def main():
         write_heatmaps(cells, args.out_dir, "throughput_eps_mean",
                        "E4 throughput (committed events/s)", "heatmap_throughput.png")
         write_heatmaps(cells, args.out_dir, "completion_rate_mean",
-                       "E4 completion rate", "heatmap_completion.png")
+                       "E4 committed / scheduled events", "heatmap_completion.png")
         write_proving_plot(policy_rows, args.out_dir)
 
-    write_figure2(policy_rows, args.out_dir / "figure2.tex")
+    write_figure2(policy_rows, args.out_dir / ("figure2.tex" if formal else "figure2-nonformal.tex"))
     write_report(cells, records, manifest, errors, warnings, policy_rows,
                  args.out_dir / "report.md", formal=formal)
 

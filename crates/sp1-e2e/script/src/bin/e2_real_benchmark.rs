@@ -67,6 +67,9 @@ struct Cli {
     /// Drop and record an acknowledged lot if this bounded queue deadline expires.
     #[arg(long, default_value_t = 1.0)]
     queue_wait_timeout_sec: f64,
+    /// Maximum permitted difference between scheduled and actual offer time, fixed before a formal run.
+    #[arg(long)]
+    pacing_max_lag_ms: Option<u64>,
     /// Prevents duplicate Fabric event IDs when re-running an interrupted experiment.
     #[arg(long)]
     run_id: Option<u64>,
@@ -88,6 +91,7 @@ struct ProducedLot {
 
 struct PlannedLot {
     lot_id: u64,
+    ordinal: u64,
     epoch_id: u64,
     events: Vec<EventWitness>,
     ingest_at_ms: Vec<u64>,
@@ -113,6 +117,16 @@ struct SeedCounters {
     saturated_lots: usize,
     max_queue_depth: usize,
     producer_duration_sec: f64,
+    last_offered_at_ms: Option<u64>,
+    offered_timing_ms: Vec<[u64; 3]>,
+}
+
+impl SeedCounters {
+    fn record_offer(&mut self, ordinal: u64, scheduled_ms: u64, actual_ms: u64) {
+        self.offered_events += 1;
+        self.last_offered_at_ms = Some(actual_ms);
+        self.offered_timing_ms.push([ordinal, scheduled_ms, actual_ms]);
+    }
 }
 
 // Any consumer exit, including evidence write failure, cancels producer pacing.
@@ -249,6 +263,7 @@ fn run<P: Prover>(cli: &Cli, prover: P) -> Result<()> {
             "acceptedPolicies":manifest_hint.as_ref().map(|manifest|manifest["acceptedPolicies"].clone()),
             "lotIdentityDomain":"run_id * 1000000000 + seed * 1000000 + lot ordinal; fresh workload domains",
             "mode":if cli.accelerated {"accelerated-pilot"} else {"poisson-paced"},
+            "pacingMaxLagMs":cli.pacing_max_lag_ms,
             "prover":format!("{:?}",cli.prover).to_lowercase(),
             "lambdaEventsPerMin":cli.lambda_events_per_min, "durationMin":cli.duration_min, "seeds":cli.seeds,
             "queueCapacity":cli.queue_capacity,"queueWaitTimeoutSec":cli.queue_wait_timeout_sec,
@@ -288,6 +303,7 @@ fn run<P: Prover>(cli: &Cli, prover: P) -> Result<()> {
         if manifest["lambdaEventsPerMin"].as_f64() != Some(cli.lambda_events_per_min)
             || manifest["durationMin"].as_f64() != Some(cli.duration_min)
             || manifest["seeds"].as_u64() != Some(cli.seeds)
+            || manifest["pacingMaxLagMs"].as_u64() != cli.pacing_max_lag_ms
         {
             bail!("runtime workload differs from trusted manifest preparation");
         }
@@ -654,6 +670,7 @@ fn prepare_lots(schedules: Vec<LotSchedule>, seed: u64, run_id: u64) -> Result<V
             .ok_or_else(|| anyhow!("event ID overflow"))?;
         plans.push(PlannedLot {
             lot_id,
+            ordinal: schedule.lot_id,
             epoch_id,
             events,
             ingest_at_ms: schedule.ingest_at_ms,
@@ -694,7 +711,14 @@ fn spawn_fabric_producer(
                 if stop.load(Ordering::Acquire) {
                     break 'lots;
                 }
-                counters.lock().unwrap().offered_events += 1;
+                {
+                    let mut stats = counters.lock().unwrap();
+                    stats.record_offer(
+                        plan.ordinal,
+                        *due_ms,
+                        started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                    );
+                }
                 if let Err(error) = fabric.post_event(&event.event_bytes) {
                     outcome
                         .failures
@@ -1096,6 +1120,7 @@ fn prepare_policy_manifest<P: Prover>(cli: &Cli, prover: &P, path: &PathBuf) -> 
         "leafProgramVKey":leaf.verifying_key().bytes32().to_string(),"aggregateProgramVKey":aggregate.verifying_key().bytes32().to_string(),
         "leafVKeyDigest":bytes32(leaf.verifying_key().hash_bytes()),"aggregateVKeyDigest":bytes32(aggregate.verifying_key().hash_bytes()),
         "lambdaEventsPerMin":cli.lambda_events_per_min,"durationMin":cli.duration_min,"seeds":cli.seeds,
+        "pacingMaxLagMs":cli.pacing_max_lag_ms,
         "acceptedPolicies":pairs,"workloadSeeds":workload_seeds,"preparation":"deterministic synthetic issuer fixture; setup only; no proofs or network posts"});
     let mut file = create_output(path)?;
     serde_json::to_writer_pretty(&mut file, &manifest)?;
@@ -1134,6 +1159,11 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     }
     if !cli.duration_min.is_finite() || cli.duration_min <= 0.0 || cli.seeds == 0 {
         bail!("--duration-min and --seeds must be positive");
+    }
+    if cli.pacing_max_lag_ms.is_some_and(|limit| (limit as f64) >= cli.duration_min * 60_000.0)
+        || (cli.out.is_some() && !cli.accelerated && cli.pacing_max_lag_ms.is_none())
+    {
+        bail!("paced E2 runtime requires a predeclared pacing-max-lag-ms within the workload horizon");
     }
     if cli.seeds > 999
         || cli.queue_capacity == 0
@@ -1264,6 +1294,37 @@ fn default_run_id() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paced_runtime_requires_predeclared_lag_limit() {
+        let missing = Cli::try_parse_from(["e2", "--out", "/tmp/e2-raw.jsonl"]).unwrap();
+        assert!(validate_cli(&missing).is_err());
+        let valid = Cli::try_parse_from([
+            "e2", "--out", "/tmp/e2-raw.jsonl", "--pacing-max-lag-ms", "1000",
+        ]).unwrap();
+        assert!(validate_cli(&valid).is_ok());
+    }
+
+    #[test]
+    fn offer_trace_preserves_scheduled_and_actual_times() {
+        let mut counters = SeedCounters::default();
+        counters.record_offer(1, 100, 120);
+        counters.record_offer(1, 110, 450);
+        let row = serde_json::to_value(&counters).unwrap();
+        assert_eq!(row["offeredEvents"], 2);
+        assert_eq!(row["lastOfferedAtMs"], 450);
+        assert_eq!(row["offeredTimingMs"], json!([[1, 100, 120], [1, 110, 450]]));
+    }
+
+    #[test]
+    fn schedule_hash_matches_trace_audit_encoding() {
+        let schedules = vec![
+            LotSchedule { lot_id: 1, ingest_at_ms: vec![0, 1, 2] },
+            LotSchedule { lot_id: 2, ingest_at_ms: vec![3, 4] },
+        ];
+        assert_eq!(schedule_fingerprint(&schedules).unwrap(),
+            "7ce27e334871047fff11f22d42baf9daeed4727d0518295c5a401942ef3245a9");
+    }
 
     #[test]
     fn native_preflight_requires_owned_process_and_two_org_provenance() {

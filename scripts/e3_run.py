@@ -4,9 +4,11 @@ import argparse
 import os
 import json
 import subprocess
+import time
 import tomllib
 from pathlib import Path
 from e4_preflight import hardware_metadata, mode_order, policy_manifest, validate_receipt, validate_receipt_chain, verify_topology
+from e3_e4_pacing import classify_pacing
 
 
 MODES = ("fabric-only", "hash-on-chain", "vecro-adapted", "proposed")
@@ -62,6 +64,7 @@ def main():
                "--np", "125", "--shipment", "64", "--epoch-s", "60", "--epochs", "60",
                "--wall-time-s", str(args.wall_time_s), "--prover", args.prover,
                "--fabric-gateway", args.fabric_gateway, "--anchor-server", args.anchor_server]
+    start_unix_ns = time.time_ns()
     try:
         run = subprocess.run(command, env=dict(os.environ, POLICY_MANIFEST=str(args.policy_manifest.resolve())), text=True, capture_output=True,
                              timeout=args.wall_time_s + 900)
@@ -74,13 +77,14 @@ def main():
             raise RuntimeError("E3 binary sourceRevision differs from --git-commit")
     except (OSError, RuntimeError, ValueError, IndexError, subprocess.TimeoutExpired) as error:
         measured = {"mode": args.mode,
-                    "status": "saturated" if isinstance(error, subprocess.TimeoutExpired) else "censored",
+                    "status": "censored",
                     "censor_reason": str(error)[:700],
                     "epochs_completed": 0, "queue_drained": False, "elapsed_s": None,
                     "offered_events": None, "committed_events": None,
                     "offered_shipments": None, "committed_shipments": None,
                     "leaf_samples": [], "aggregate_samples": [], "audit_samples": [],
                     "gas_samples": [], "calldata_samples": [], "transactions": []}
+    end_unix_ns = time.time_ns()
     if measured.get("status") == "ok" and (
             measured.get("epochs_completed") != 60 or not measured.get("queue_drained")
             or measured.get("committed_events") != measured.get("offered_events")
@@ -102,6 +106,7 @@ def main():
                 or measured.get("offered_shipments")!=trusted_workload.get("offeredShipments")
                 or str(measured.get("workload_digest","")).removeprefix("0x").lower()!=str(trusted_workload.get("digest","")).removeprefix("0x").lower()):
             raise RuntimeError("E3 result differs from the paced trusted prebuilt workload")
+    classify_pacing(measured, trusted_workload, 3_600_000)
     record = {"experiment": "E3", "protocolVersion": 2,
               "registry_manifest_sha256": registry_sha, "ledgerIsolation":isolation, "acceptedPolicies": accepted_policies,
               "trustedWorkload":trusted_workload,
@@ -115,6 +120,7 @@ def main():
               "seed": args.seed, "prover": args.prover, "np": 125,
               "lambda_events_per_min": 480, "duration_min": 60,
               "shipment": 64, "epoch_s": 60, "epochs_target": 60,
+              "startUnixNs": start_unix_ns, "endUnixNs": end_unix_ns,
               "measurement": measured}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("x") as output:

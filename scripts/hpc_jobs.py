@@ -3,7 +3,7 @@
 import argparse, hashlib, json, re, shlex, subprocess
 from pathlib import Path
 
-PHASES = ('gate', 'prepare', 'preflight', 'e1', 'e2-pilot', 'e2', 'e3', 'e4')
+PHASES = ('gate', 'prepare', 'preflight', 'e1', 'e2-pilot', 'e2-paced-pilot', 'e2', 'e3', 'e4')
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -60,7 +60,7 @@ def render(config, phase, output_root, revision):
     if root.is_relative_to(REPO): raise ValueError('runtime/output root must be outside Git')
     if not re.fullmatch(r'[0-9a-f]{40}', revision): raise ValueError('full source revision required')
     gate = config.get('gate')
-    if phase in ('prepare','preflight','e2-pilot','e2','e3','e4') and (not gate or not Path(gate).is_file()):
+    if phase in ('prepare','preflight','e2-pilot','e2-paced-pilot','e2','e3','e4') and (not gate or not Path(gate).is_file()):
         raise ValueError('passed gate path is required before preparing formal E3/E4')
     if gate and phase != 'gate':
         data=json.loads(Path(gate).read_text())
