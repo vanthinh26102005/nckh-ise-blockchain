@@ -330,6 +330,8 @@ E2 formal tối thiểu30giờ producer + setup/drain/proving; generator từ ch
 
 E2 GPU pilot phải có ít nhất một anchored lot, matching source/host/proverCUDA/axes; review counters/saturation/terminals và runtime trước khi đặt `pilot_reviewed=true`. Chỉ có rawfile hoặc exit0 không đủ chứng minh workload đầy đủ.
 
+Với E2 `bounded-concurrent-v1`, thời gian chờ queue của mỗi lot bắt đầu sau Fabric readback, bao gồm thời gian chờ các lot trước được release; khi được release, lot luôn thử vào queue một lần kể cả nếu ngân sách chờ đã hết. Analyzer vẫn đánh dấu producer này nonformal cho đến khi được xác minh trên hệ thống thực.
+
 Pilot paced không thay thế gate accelerated hiện được `e2` yêu cầu, cũng không chứng minh throughput ổn định. Khi E2 runner trả nonzero sau khi đã tạo raw, candidate thử ghi `e2-analysis-partial.json` và vẫn giữ lỗi job. Nếu tiến trình bị kill hoặc raw cắt dở, giữ nguyên bản gốc và phân tích/phục hồi riêng; không gọi kết quả đó là formal. E3/E4 ghi trace theo danh tính sự kiện và thời điểm phía ứng dụng ngay trước lời gọi Fabric, không phải timestamp server; phân tích chính thức yêu cầu đối chiếu trace với catalog và ngưỡng đã ghi. Với shipment chia nhiều proof, chỉ lấy một mẫu audit từ acknowledgement cuối đến receipt cuối. Run có trace thiếu hoặc vi phạm pacing được giữ và đánh dấu censored.
 
 ## 9. Collect, analyze đầy đủ và gửi report

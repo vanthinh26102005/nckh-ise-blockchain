@@ -22,7 +22,7 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -64,7 +64,7 @@ struct Cli {
     preflight: Option<PathBuf>,
     #[arg(long, default_value_t = 8)]
     queue_capacity: usize,
-    /// Drop and record an acknowledged lot if this bounded queue deadline expires.
+    /// Queue wait budget since Fabric readback; always try once when released.
     #[arg(long, default_value_t = 1.0)]
     queue_wait_timeout_sec: f64,
     /// Maximum permitted difference between scheduled and actual offer time, fixed before a formal run.
@@ -87,6 +87,7 @@ struct ProducedLot {
     epoch_id: u64,
     events: Vec<EventWitness>,
     acknowledged_at: Instant,
+    ready_at: Instant,
 }
 
 struct PlannedLot {
@@ -124,7 +125,7 @@ struct SeedCounters {
 impl SeedCounters {
     fn record_offer(&mut self, ordinal: u64, scheduled_ms: u64, actual_ms: u64) {
         self.offered_events += 1;
-        self.last_offered_at_ms = Some(actual_ms);
+        self.last_offered_at_ms = Some(self.last_offered_at_ms.unwrap_or(0).max(actual_ms));
         self.offered_timing_ms.push([ordinal, scheduled_ms, actual_ms]);
     }
 }
@@ -137,11 +138,22 @@ impl Drop for StopProducerOnDrop {
     }
 }
 
+struct StopOnPanic(Arc<AtomicBool>);
+impl Drop for StopOnPanic {
+    fn drop(&mut self) {
+        if thread::panicking() { self.0.store(true, Ordering::Release); }
+    }
+}
+
 #[derive(Default)]
 struct ProducerOutcome {
     failures: BTreeMap<u64, (&'static str, String)>,
     committed_lots: HashSet<u64>,
     failure: Option<String>,
+}
+
+fn lot_terminal_status(committed: bool, offered: bool) -> &'static str {
+    if committed || offered { "failed" } else { "not_offered" }
 }
 
 struct AnchorClient(HttpEndpoint);
@@ -263,6 +275,7 @@ fn run<P: Prover>(cli: &Cli, prover: P) -> Result<()> {
             "acceptedPolicies":manifest_hint.as_ref().map(|manifest|manifest["acceptedPolicies"].clone()),
             "lotIdentityDomain":"run_id * 1000000000 + seed * 1000000 + lot ordinal; fresh workload domains",
             "mode":if cli.accelerated {"accelerated-pilot"} else {"poisson-paced"},
+            "producerMode":"bounded-concurrent-v1",
             "pacingMaxLagMs":cli.pacing_max_lag_ms,
             "prover":format!("{:?}",cli.prover).to_lowercase(),
             "lambdaEventsPerMin":cli.lambda_events_per_min, "durationMin":cli.duration_min, "seeds":cli.seeds,
@@ -304,6 +317,7 @@ fn run<P: Prover>(cli: &Cli, prover: P) -> Result<()> {
             || manifest["durationMin"].as_f64() != Some(cli.duration_min)
             || manifest["seeds"].as_u64() != Some(cli.seeds)
             || manifest["pacingMaxLagMs"].as_u64() != cli.pacing_max_lag_ms
+            || manifest["producerMode"].as_str() != Some("bounded-concurrent-v1")
         {
             bail!("runtime workload differs from trusted manifest preparation");
         }
@@ -583,6 +597,9 @@ fn run<P: Prover>(cli: &Cli, prover: P) -> Result<()> {
         if failure.is_none() {
             failure = outcome.failure.clone();
         }
+        let offered_lots: HashSet<u64> = counters.offered_timing_ms.iter()
+            .map(|row| global_lot_id(run_id, seed, row[0]))
+            .collect::<Result<_>>()?;
         for (lot_id, epoch_id, event_count) in &lot_info {
             if recorded.contains(lot_id) {
                 continue;
@@ -604,7 +621,7 @@ fn run<P: Prover>(cli: &Cli, prover: P) -> Result<()> {
                 &mut output,
                 &json!({"kind":"lot","runId":run_id,"seed":seed,"lotId":lot_id,
                 "epochId":epoch_id,"eventCount":event_count,
-                "status":if outcome.committed_lots.contains(lot_id){"failed"}else{"not_offered"},
+                "status":lot_terminal_status(outcome.committed_lots.contains(lot_id), offered_lots.contains(lot_id)),
                 "failureStage":stage,"error":error}),
             )?;
         }
@@ -691,96 +708,120 @@ fn spawn_fabric_producer(
     queue_capacity: usize,
 ) -> thread::JoinHandle<ProducerOutcome> {
     thread::spawn(move || {
+        const WORKERS: usize = 32;
         let started = Instant::now();
         let mut outcome = ProducerOutcome::default();
-        'lots: for mut plan in plans {
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            counters.lock().unwrap().offered_lots += 1;
-            for (event, due_ms) in plan.events.iter().zip(&plan.ingest_at_ms) {
-                if !accelerated {
-                    let due = started + Duration::from_millis(*due_ms);
-                    while let Some(wait) = due.checked_duration_since(Instant::now()) {
-                        if stop.load(Ordering::Acquire) {
-                            break 'lots;
+        let worker_count = WORKERS.min(plans.len().max(1));
+        let mut assignments: Vec<Vec<(usize, PlannedLot)>> = (0..worker_count).map(|_| Vec::new()).collect();
+        for (index, plan) in plans.into_iter().enumerate() {
+            assignments[index % worker_count].push((index, plan));
+        }
+        let (results, completed) = mpsc::channel();
+        let released = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for assigned in assignments {
+            let fabric = fabric.clone();
+            let results = results.clone();
+            let stop = Arc::clone(&stop);
+            let counters = Arc::clone(&counters);
+            let released = Arc::clone(&released);
+            handles.push(thread::spawn(move || {
+                let _stop_on_panic = StopOnPanic(Arc::clone(&stop));
+                for (index, mut plan) in assigned {
+                    while index >= released.load(Ordering::Acquire).saturating_add(WORKERS) {
+                        if stop.load(Ordering::Acquire) { return; }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    if stop.load(Ordering::Acquire) { return; }
+                    let mut committed = false;
+                    let result = (|| -> std::result::Result<ProducedLot, (&'static str, String)> {
+                        for (event_index, (event, due_ms)) in plan.events.iter().zip(&plan.ingest_at_ms).enumerate() {
+                            if !accelerated {
+                                let due = started + Duration::from_millis(*due_ms);
+                                while let Some(wait) = due.checked_duration_since(Instant::now()) {
+                                    if stop.load(Ordering::Acquire) { return Err(("producer_stopped", "producer stopped".into())); }
+                                    thread::sleep(wait.min(Duration::from_millis(50)));
+                                }
+                            }
+                            if stop.load(Ordering::Acquire) { return Err(("producer_stopped", "producer stopped".into())); }
+                            {
+                                let mut stats = counters.lock().unwrap();
+                                if event_index == 0 { stats.offered_lots += 1; }
+                                stats.record_offer(plan.ordinal, *due_ms,
+                                    started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
+                            }
+                            fabric.post_event(&event.event_bytes).map_err(|e| ("fabric", e.to_string()))?;
+                            counters.lock().unwrap().committed_events += 1;
                         }
-                        thread::sleep(wait.min(Duration::from_millis(50)));
-                    }
+                        counters.lock().unwrap().committed_lots += 1;
+                        committed = true;
+                        let acknowledged_at = Instant::now();
+                        for event in &mut plan.events {
+                            event.event_bytes = fabric.read_committed_event(&event.event_bytes)
+                                .map_err(|e| ("fabric_readback", e.to_string()))?;
+                            counters.lock().unwrap().readback_events += 1;
+                        }
+                        counters.lock().unwrap().readback_lots += 1;
+                        Ok(ProducedLot { seed, lot_id: plan.lot_id, epoch_id: plan.epoch_id,
+                            events: plan.events, acknowledged_at, ready_at: Instant::now() })
+                    })();
+                    let failed = result.is_err();
+                    if results.send((index, plan.lot_id, committed, result)).is_err() { return; }
+                    if failed { stop.store(true, Ordering::Release); return; }
                 }
-                if stop.load(Ordering::Acquire) {
-                    break 'lots;
-                }
-                {
-                    let mut stats = counters.lock().unwrap();
-                    stats.record_offer(
-                        plan.ordinal,
-                        *due_ms,
-                        started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                    );
-                }
-                if let Err(error) = fabric.post_event(&event.event_bytes) {
-                    outcome
-                        .failures
-                        .insert(plan.lot_id, ("fabric", error.to_string()));
-                    outcome.failure = Some(error.to_string());
-                    break 'lots;
-                }
-                counters.lock().unwrap().committed_events += 1;
-            }
-            counters.lock().unwrap().committed_lots += 1;
-            outcome.committed_lots.insert(plan.lot_id);
-            let acknowledged_at = Instant::now();
-            for event in &mut plan.events {
-                match fabric.read_committed_event(&event.event_bytes) {
-                    Ok(ledger_bytes) => {
-                        event.event_bytes = ledger_bytes;
-                        counters.lock().unwrap().readback_events += 1;
-                    }
-                    Err(error) => {
-                        outcome.failures.insert(plan.lot_id, ("fabric_readback", error.to_string()));
-                        outcome.failure = Some(error.to_string());
-                        break 'lots;
-                    }
+            }));
+        }
+        drop(results);
+        let mut next = 0usize;
+        let mut ready = BTreeMap::new();
+        for (index, lot_id, committed, result) in completed {
+            if committed { outcome.committed_lots.insert(lot_id); }
+            match result {
+                Ok(lot) => { ready.insert(index, lot); }
+                Err((stage, error)) => {
+                    outcome.failures.insert(lot_id, (stage, error.clone()));
+                    if outcome.failure.is_none() { outcome.failure = Some(error); }
+                    stop.store(true, Ordering::Release);
                 }
             }
-            counters.lock().unwrap().readback_lots += 1;
-            let lot = ProducedLot {
-                seed,
-                lot_id: plan.lot_id,
-                epoch_id: plan.epoch_id,
-                events: plan.events,
-                acknowledged_at,
-            };
-            match queue::send_before_deadline(&sender, lot, &stop, queue_timeout) {
-                Ok(()) => {
-                    let mut stats = counters.lock().unwrap();
-                    stats.queued_lots += 1;
-                    let depth = stats
-                        .queued_lots
-                        .saturating_sub(stats.received_lots)
-                        .min(queue_capacity);
-                    stats.max_queue_depth = stats.max_queue_depth.max(depth);
-                }
-                Err((lot, queue::SendFailure::Saturated)) => {
-                    let mut stats = counters.lock().unwrap();
-                    stats.saturated_lots += 1;
-                    stats.max_queue_depth = queue_capacity;
-                    outcome.failures.insert(
-                        lot.lot_id,
-                        ("queue_saturated", "bounded queue deadline expired".into()),
-                    );
-                }
-                Err((lot, reason)) => {
-                    outcome.failures.insert(
-                        lot.lot_id,
-                        ("queue_stopped", format!("consumer stopped: {reason:?}")),
-                    );
-                    break;
+            if outcome.failure.is_none() {
+                while let Some(lot) = ready.remove(&next) {
+                    let waited = lot.ready_at.elapsed();
+                    let result = queue::send_before_deadline(
+                        &sender, lot, &stop, queue_timeout.saturating_sub(waited));
+                    match result {
+                        Ok(()) => {
+                            let mut stats = counters.lock().unwrap();
+                            stats.queued_lots += 1;
+                            let depth = stats.queued_lots.saturating_sub(stats.received_lots).min(queue_capacity);
+                            stats.max_queue_depth = stats.max_queue_depth.max(depth);
+                        }
+                        Err((lot, queue::SendFailure::Saturated)) => {
+                            let mut stats = counters.lock().unwrap();
+                            stats.saturated_lots += 1;
+                            stats.max_queue_depth = queue_capacity;
+                            outcome.failures.insert(lot.lot_id, ("queue_saturated", "bounded queue deadline expired".into()));
+                        }
+                        Err((lot, reason)) => {
+                            outcome.failures.insert(lot.lot_id, ("queue_stopped", format!("consumer stopped: {reason:?}")));
+                            stop.store(true, Ordering::Release);
+                            outcome.failure = Some("consumer stopped".into());
+                            break;
+                        }
+                    }
+                    next += 1;
+                    released.store(next, Ordering::Release);
                 }
             }
         }
-        counters.lock().unwrap().producer_duration_sec = started.elapsed().as_secs_f64();
+        for handle in handles {
+            if handle.join().is_err() && outcome.failure.is_none() {
+                outcome.failure = Some("Fabric worker panicked".into());
+            }
+        }
+        let mut stats = counters.lock().unwrap();
+        stats.producer_duration_sec = started.elapsed().as_secs_f64();
+        stats.offered_timing_ms.sort_unstable();
         outcome
     })
 }
@@ -1116,6 +1157,7 @@ fn prepare_policy_manifest<P: Prover>(cli: &Cli, prover: &P, path: &PathBuf) -> 
         pairs.push(pair);
     }
     let manifest = json!({"protocolVersion":2,"runId":run_id,"sourceRevision":revision,"sourceDirty":dirty,
+        "producerMode":"bounded-concurrent-v1",
         "validationKind":if cli.local_smoke {"local-smoke"} else {"formal"},
         "leafProgramVKey":leaf.verifying_key().bytes32().to_string(),"aggregateProgramVKey":aggregate.verifying_key().bytes32().to_string(),
         "leafVKeyDigest":bytes32(leaf.verifying_key().hash_bytes()),"aggregateVKeyDigest":bytes32(aggregate.verifying_key().hash_bytes()),
@@ -1296,6 +1338,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partially_offered_lot_is_failed_not_unoffered() {
+        assert_eq!(lot_terminal_status(false, true), "failed");
+        assert_eq!(lot_terminal_status(false, false), "not_offered");
+        assert_eq!(lot_terminal_status(true, true), "failed");
+    }
+
+    #[test]
     fn paced_runtime_requires_predeclared_lag_limit() {
         let missing = Cli::try_parse_from(["e2", "--out", "/tmp/e2-raw.jsonl"]).unwrap();
         assert!(validate_cli(&missing).is_err());
@@ -1314,6 +1363,267 @@ mod tests {
         assert_eq!(row["offeredEvents"], 2);
         assert_eq!(row["lastOfferedAtMs"], 450);
         assert_eq!(row["offeredTimingMs"], json!([[1, 100, 120], [1, 110, 450]]));
+    }
+
+    #[test]
+    fn last_offer_is_latest_timestamp_when_workers_report_out_of_order() {
+        let mut counters = SeedCounters::default();
+        counters.record_offer(2, 200, 300);
+        counters.record_offer(1, 100, 120);
+        assert_eq!(counters.last_offered_at_ms, Some(300));
+    }
+
+    #[test]
+    fn independent_lots_start_before_slow_fabric_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&accepted);
+        let server = thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(2);
+            let mut handlers = Vec::new();
+            while Instant::now() < end && seen.load(Ordering::Acquire) < 2 {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let count = Arc::clone(&seen);
+                        handlers.push(thread::spawn(move || {
+                            stream.set_nonblocking(false).unwrap();
+                            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                            let mut request = [0; 2048];
+                            stream.read(&mut request).unwrap();
+                            count.fetch_add(1, Ordering::Release);
+                            let wait = Instant::now() + Duration::from_millis(400);
+                            while count.load(Ordering::Acquire) < 2 && Instant::now() < wait {
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            let _ = stream.write_all(b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n");
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+                    Err(e) => panic!("test listener: {e}"),
+                }
+            }
+            for handler in handlers { handler.join().unwrap(); }
+        });
+        let plans = (1..=2).map(|ordinal| PlannedLot {
+            lot_id: ordinal, ordinal, epoch_id: ordinal,
+            events: benchmark_events_for_lot(1, ordinal, ordinal, ordinal * 100, 8).unwrap(),
+            ingest_at_ms: vec![0; 8],
+        }).collect();
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let producer = spawn_fabric_producer(
+            FabricGateway::from_url(&format!("http://{address}")).unwrap(), sender, plans, 1,
+            false, Duration::from_millis(1), Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(SeedCounters::default())), 8,
+        );
+        let outcome = producer.join().unwrap();
+        drop(receiver);
+        server.join().unwrap();
+        assert_eq!(accepted.load(Ordering::Acquire), 2);
+        assert!(outcome.failure.is_some());
+    }
+
+    fn exercise_concurrent_lots(lot_count: u64, saturated: bool, queue_timeout: Duration) -> u64 {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::collections::HashMap;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let server_done = Arc::clone(&finished);
+        let store = Arc::new(Mutex::new(HashMap::<u64, Value>::new()));
+        let server = thread::spawn(move || {
+            let mut handlers: Vec<thread::JoinHandle<()>> = Vec::new();
+            while !server_done.load(Ordering::Acquire) {
+                let mut i = 0;
+                while i < handlers.len() {
+                    if handlers[i].is_finished() { handlers.swap_remove(i).join().unwrap(); }
+                    else { i += 1; }
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let store = Arc::clone(&store);
+                        handlers.push(thread::spawn(move || {
+                            stream.set_nonblocking(false).unwrap();
+                            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 4096];
+                            let (header_end, body_len) = loop {
+                                let n = stream.read(&mut chunk).unwrap();
+                                assert!(n > 0);
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(end) = buf.windows(4).position(|v| v == b"\r\n\r\n") {
+                                    let header = String::from_utf8_lossy(&buf[..end]);
+                                    let len = header.lines().find_map(|line| line.strip_prefix("Content-Length: "))
+                                        .unwrap().parse::<usize>().unwrap();
+                                    break (end + 4, len);
+                                }
+                            };
+                            while buf.len() < header_end + body_len {
+                                let n = stream.read(&mut chunk).unwrap();
+                                assert!(n > 0);
+                                buf.extend_from_slice(&chunk[..n]);
+                            }
+                            let header = String::from_utf8_lossy(&buf[..header_end]);
+                            let (status, body) = if header.starts_with("POST ") {
+                                let value: Value = serde_json::from_slice(&buf[header_end..header_end + body_len]).unwrap();
+                                let bytes = STANDARD.decode(value["canonicalEvent"].as_str().unwrap()).unwrap();
+                                let id = u64::from_be_bytes(bytes[1..9].try_into().unwrap());
+                                if id == 100 { thread::sleep(Duration::from_millis(150)); }
+                                store.lock().unwrap().insert(id, json!({"eventId":id.to_string(),
+                                    "canonicalEvent":value["canonicalEvent"], "digest":value["digest"]}));
+                                (201, String::new())
+                            } else {
+                                let path = header.lines().next().unwrap().split_whitespace().nth(1).unwrap();
+                                let id = path.rsplit('/').next().unwrap().parse::<u64>().unwrap();
+                                (200, store.lock().unwrap().get(&id).unwrap().to_string())
+                            };
+                            write!(stream, "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
+                    Err(e) => panic!("test listener: {e}"),
+                }
+            }
+            for handler in handlers { handler.join().unwrap(); }
+        });
+        let plans = (1..=lot_count).map(|ordinal| PlannedLot {
+            lot_id: ordinal, ordinal, epoch_id: ordinal,
+            events: benchmark_events_for_lot(1, ordinal, ordinal, ordinal * 100, 8).unwrap(),
+            ingest_at_ms: vec![0; 8],
+        }).collect();
+        let counters = Arc::new(Mutex::new(SeedCounters::default()));
+        let capacity = if saturated { 1 } else { 8 };
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        let producer = spawn_fabric_producer(FabricGateway::from_url(&format!("http://{address}")).unwrap(),
+            sender, plans, 1, false, queue_timeout, Arc::new(AtomicBool::new(false)),
+            Arc::clone(&counters), capacity);
+        let (outcome, received) = if saturated {
+            let outcome = producer.join().unwrap();
+            (outcome, receiver.iter().map(|lot| lot.lot_id).collect::<Vec<_>>())
+        } else {
+            let received = receiver.iter().map(|lot| lot.lot_id).collect::<Vec<_>>();
+            (producer.join().unwrap(), received)
+        };
+        finished.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(outcome.failure.is_none());
+        let counters = counters.lock().unwrap();
+        assert_eq!((counters.offered_events, counters.committed_events, counters.readback_events),
+                   (lot_count as usize * 8, lot_count as usize * 8, lot_count as usize * 8));
+        if saturated {
+            assert_eq!(received, vec![1]);
+            assert_eq!(counters.saturated_lots, lot_count as usize - 1);
+            assert_eq!(outcome.committed_lots.len(), lot_count as usize);
+            assert_eq!(outcome.failures.len(), lot_count as usize - 1);
+            assert!(outcome.failures.values().all(|(stage, _)| *stage == "queue_saturated"));
+        } else {
+            assert_eq!(received, (1..=lot_count).collect::<Vec<_>>());
+            assert!(outcome.failures.is_empty());
+        }
+        assert_eq!(counters.last_offered_at_ms, counters.offered_timing_ms.iter().map(|v| v[2]).max());
+        let last_first = counters.offered_timing_ms.iter().filter(|v| v[0] == 1).map(|v| v[2]).max().unwrap();
+        let first_second = counters.offered_timing_ms.iter().filter(|v| v[0] == 2).map(|v| v[2]).min().unwrap();
+        assert!(first_second < last_first);
+        counters.offered_timing_ms.iter().filter(|v| v[0] == lot_count).map(|v| v[2]).min().unwrap()
+    }
+
+    #[test]
+    fn concurrent_lots_release_in_schedule_order_after_readback() {
+        exercise_concurrent_lots(2, false, Duration::from_millis(1));
+    }
+
+    #[test]
+    fn concurrent_window_preserves_saturated_lots_with_slow_consumer() {
+        exercise_concurrent_lots(40, true, Duration::from_millis(1));
+    }
+
+    #[test]
+    fn full_proof_queue_does_not_repeat_a_timeout_for_each_waiting_lot() {
+        let last_lot_first_offer = exercise_concurrent_lots(40, true, Duration::from_secs(1));
+        assert!(last_lot_first_offer < 5_000, "last lot offered at {last_lot_first_offer} ms");
+    }
+
+    #[test]
+    fn cancelled_lot_is_not_counted_as_offered_before_first_event() {
+        let plans = vec![PlannedLot { lot_id: 1, ordinal: 1, epoch_id: 1,
+            events: benchmark_events_for_lot(1, 1, 1, 100, 8).unwrap(),
+            ingest_at_ms: vec![5_000; 8] }];
+        let counters = Arc::new(Mutex::new(SeedCounters::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let producer = spawn_fabric_producer(FabricGateway::from_url("http://127.0.0.1:1").unwrap(),
+            sender, plans, 1, false, Duration::ZERO, Arc::clone(&stop), Arc::clone(&counters), 1);
+        thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Release);
+        producer.join().unwrap();
+        drop(receiver);
+        let counters = counters.lock().unwrap();
+        assert_eq!((counters.offered_lots, counters.offered_events), (0, 0));
+    }
+
+    #[test]
+    fn fabric_failure_after_first_ack_preserves_partial_offer() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for status in [201, 500] {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(e) => panic!("test listener: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0; 4096];
+                let total = loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buf.windows(4).position(|v| v == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&buf[..end]);
+                        let len = header.lines().find_map(|line| line.strip_prefix("Content-Length: "))
+                            .unwrap().parse::<usize>().unwrap();
+                        break end + 4 + len;
+                    }
+                };
+                while buf.len() < total {
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                write!(stream, "HTTP/1.1 {status} OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+        });
+        let plans = vec![PlannedLot { lot_id: 1, ordinal: 1, epoch_id: 1,
+            events: benchmark_events_for_lot(1, 1, 1, 100, 8).unwrap(), ingest_at_ms: vec![0; 8] }];
+        let counters = Arc::new(Mutex::new(SeedCounters::default()));
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let producer = spawn_fabric_producer(FabricGateway::from_url(&format!("http://{address}")).unwrap(),
+            sender, plans, 1, false, Duration::ZERO, Arc::new(AtomicBool::new(false)), Arc::clone(&counters), 1);
+        let outcome = producer.join().unwrap();
+        server.join().unwrap();
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(outcome.failures.get(&1).unwrap().0, "fabric");
+        assert!(!outcome.committed_lots.contains(&1));
+        let counts = counters.lock().unwrap();
+        assert_eq!((counts.offered_lots, counts.offered_events, counts.committed_events), (1, 2, 1));
+        assert_eq!(lot_terminal_status(false, counts.offered_timing_ms.iter().any(|row| row[0] == 1)), "failed");
     }
 
     #[test]

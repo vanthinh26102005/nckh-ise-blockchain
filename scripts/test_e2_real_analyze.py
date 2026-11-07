@@ -228,6 +228,29 @@ class E2AccountingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pacing"):
             analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
 
+    def test_concurrent_trace_accepts_nonmonotonic_actual_times_only_with_bound_mode(self):
+        rows, manifest, _ = complete_pacing_fixture()
+        rows[0]["producerMode"] = manifest["producerMode"] = "bounded-concurrent-v1"
+        terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
+        trace = [item.copy() for item in terminal["offeredTimingMs"]]
+        trace[63][2] = trace[64][2] + 1
+        terminal["offeredTimingMs"] = trace
+        raw = json.dumps(manifest).encode()
+        rows[0]["registry_manifest_sha256"] = hashlib.sha256(raw).hexdigest()
+        result = analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw, allow_partial=True)
+        self.assertFalse(result["formalComplete"])
+        self.assertIn("concurrent producer is not yet validated for formal E2", result["nonformalReasons"])
+        trace[63][2] = 3_600_000
+        terminal["lastOfferedAtMs"] = 3_600_000
+        result = analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw, allow_partial=True)
+        self.assertTrue(any("exceeds the workload horizon" in reason for reason in result["nonformalReasons"]))
+        self.assertTrue(any("exceeds its declared limit" in reason for reason in result["nonformalReasons"]))
+        manifest.pop("producerMode")
+        raw = json.dumps(manifest).encode()
+        rows[0]["registry_manifest_sha256"] = hashlib.sha256(raw).hexdigest()
+        with self.assertRaisesRegex(ValueError, "producer mode"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw, allow_partial=True)
+
     def test_late_offer_within_horizon_cannot_be_formal(self):
         rows, manifest, raw = complete_pacing_fixture()
         terminal = next(row for row in rows if row.get("kind") == "seed_terminal")

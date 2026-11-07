@@ -95,6 +95,11 @@ def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None
             raise ValueError(f"invalid {field}")
     if run.get("mode") != "poisson-paced":
         reasons.append("accelerated/pilot pacing")
+    producer_mode = run.get("producerMode")
+    if producer_mode not in (None, "bounded-concurrent-v1"):
+        raise ValueError("unknown producer mode")
+    if producer_mode == "bounded-concurrent-v1":
+        reasons.append("concurrent producer is not yet validated for formal E2")
     pacing_limit = run.get("pacingMaxLagMs")
     if not local_smoke and run.get("mode") == "poisson-paced":
         if (type(pacing_limit) is not int or pacing_limit < 0
@@ -124,6 +129,8 @@ def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None
             raise ValueError("raw run does not match the supplied trusted policy manifest digest")
         if policy_manifest.get("protocolVersion") != 2 or policy_manifest.get("runId") != run_id:
             raise ValueError("trusted manifest protocol or run ID mismatch")
+        if policy_manifest.get("producerMode") != producer_mode:
+            raise ValueError("producer mode differs from trusted manifest")
         if (policy_manifest.get("sourceRevision") != run.get("sourceRevision")
                 or policy_manifest.get("sourceDirty") is not False
                 or policy_manifest.get("validationKind", "formal") != validation_kind):
@@ -287,8 +294,10 @@ def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None
             if (not isinstance(trace, list) or len(trace) != terminal["offeredEvents"]
                     or any(not isinstance(pair, list) or len(pair) != 3
                            or any(type(v) is not int or v < 0 for v in pair) for pair in trace)
-                    or any(a[0] > b[0] or a[1] > b[1] or a[2] > b[2] for a, b in zip(trace, trace[1:]))
-                    or (trace and terminal.get("lastOfferedAtMs") != trace[-1][2])):
+                    or any(a[0] > b[0] or a[1] > b[1]
+                           or (a[2] > b[2] and (producer_mode is None or a[0] == b[0]))
+                           for a, b in zip(trace, trace[1:]))
+                    or (trace and terminal.get("lastOfferedAtMs") != max(row[2] for row in trace))):
                 raise ValueError(f"seed {seed}: invalid offer timing trace")
             if plan is not None and len(trace) == scheduled_events:
                 schedule = []
