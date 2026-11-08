@@ -140,6 +140,20 @@ impl CudaClientInner {
 
         // Connect to the server we just started.
         let connection = Self::connect_inner(cuda_id).await?;
+        #[cfg(target_os = "linux")]
+        {
+            let peer = connection.peer_cred().map_err(|error| {
+                CudaClientError::new_connect(error, "Could not verify GPU server socket peer")
+            })?;
+            let spawned_pid = child.id();
+            if !crate::server_identity::matches_spawned_server(spawned_pid, peer.pid()) {
+                return Err(CudaClientError::new_connect(
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "GPU socket peer differs from spawned server"),
+                    "GPU server socket peer mismatch",
+                ));
+            }
+            tracing::info!(server_pid = ?spawned_pid, "GPU server socket peer verified");
+        }
         let inner = CudaClientInner { stream: Some(Mutex::new(connection)), _child: child };
 
         let inner = Arc::new(inner);

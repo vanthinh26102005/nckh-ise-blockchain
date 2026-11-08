@@ -10,6 +10,9 @@ pub mod pk;
 /// The server startup logic.
 mod server;
 
+#[cfg(any(test, target_arch = "x86_64", target_os = "linux"))]
+mod server_identity;
+
 mod error;
 pub use error::CudaClientError;
 

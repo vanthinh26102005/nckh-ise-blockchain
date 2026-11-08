@@ -34,8 +34,17 @@ mod native {
     /// Start the server binary, ideally with systemd-run. If systemd (--user) is not available,
     /// we will run the binary as a daemon.
     async fn start_binary(cuda_id: u32, path: &Path) -> Result<Child, CudaClientError> {
+        let inherited = match std::env::var("CUDA_VISIBLE_DEVICES") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => return Err(CudaClientError::new_connect(
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid CUDA visibility"), "GPU allocation")),
+        };
+        let visible = crate::server_identity::server_device_mask(inherited.as_deref(), cuda_id)
+            .map_err(|error| CudaClientError::new_connect(
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, error), "GPU allocation"))?;
         let mut cmd = Command::new(path);
-        cmd.env("CUDA_VISIBLE_DEVICES", cuda_id.to_string());
+        cmd.env("CUDA_VISIBLE_DEVICES", visible);
 
         cmd.kill_on_drop(true)
             .stdout(Stdio::inherit())
