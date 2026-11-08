@@ -1,0 +1,55 @@
+diff --git a/sp1-gpu/crates/server/src/main.rs b/sp1-gpu/crates/server/src/main.rs
+index 65e94f5..e7571b4 100644
+--- a/sp1-gpu/crates/server/src/main.rs
++++ b/sp1-gpu/crates/server/src/main.rs
+@@ -10,6 +10,7 @@ use server::Server;
+ use sp1_gpu_cudart::run_in_place;
+
+ mod server;
++mod socket_id;
+
+ #[derive(Debug, Parser)]
+ struct Args {
+@@ -29,10 +30,14 @@ async fn main() {
+         return;
+     }
+
+-    let cuda_device_id = std::env::var("CUDA_VISIBLE_DEVICES")
+-        .expect("CUDA_VISIBLE_DEVICES must be set")
+-        .parse()
+-        .expect("Expected only one CUDA device as a u32");
++    let mask = std::env::var("CUDA_VISIBLE_DEVICES").expect("CUDA_VISIBLE_DEVICES must be set");
++    let socket_id = match std::env::var("SP1_GPU_SERVER_SOCKET_ID") {
++        Ok(value) => Some(value),
++        Err(std::env::VarError::NotPresent) => None,
++        Err(error) => panic!("Invalid SP1_GPU_SERVER_SOCKET_ID: {error}"),
++    };
++    let cuda_device_id = socket_id::socket_id(&mask, socket_id.as_deref())
++        .expect("Expected a numeric GPU server socket ID");
+
+     let server = Server { cuda_device_id };
+
+diff --git a/sp1-gpu/crates/server/src/socket_id.rs b/sp1-gpu/crates/server/src/socket_id.rs
+new file mode 100644
+index 0000000..82370fe
+--- /dev/null
++++ b/sp1-gpu/crates/server/src/socket_id.rs
+@@ -0,0 +1,18 @@
++pub fn socket_id(mask: &str, explicit: Option<&str>) -> Result<u32, std::num::ParseIntError> {
++    explicit.unwrap_or(mask).parse()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::socket_id;
++    #[test]
++    fn mig_mask_uses_explicit_socket_id_without_parsing_mask() {
++        assert_eq!(socket_id("MIG-01234567-abcd", Some("0")).unwrap(), 0);
++    }
++    #[test]
++    fn numeric_legacy_mask_still_selects_its_socket() {
++        assert_eq!(socket_id("2", None).unwrap(), 2);
++        assert!(socket_id("MIG-01234567-abcd", None).is_err());
++        assert!(socket_id("0", Some("bad")).is_err());
++    }
++}

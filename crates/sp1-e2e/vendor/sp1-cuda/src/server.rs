@@ -45,6 +45,7 @@ mod native {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, error), "GPU allocation"))?;
         let mut cmd = Command::new(path);
         cmd.env("CUDA_VISIBLE_DEVICES", visible);
+        cmd.env("SP1_GPU_SERVER_SOCKET_ID", cuda_id.to_string());
 
         cmd.kill_on_drop(true)
             .stdout(Stdio::inherit())
