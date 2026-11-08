@@ -120,6 +120,7 @@ struct SeedCounters {
     producer_duration_sec: f64,
     last_offered_at_ms: Option<u64>,
     offered_timing_ms: Vec<[u64; 3]>,
+    fabric_post_timing_ms: Vec<[u64; 4]>,
 }
 
 impl SeedCounters {
@@ -276,6 +277,7 @@ fn run<P: Prover>(cli: &Cli, prover: P) -> Result<()> {
             "lotIdentityDomain":"run_id * 1000000000 + seed * 1000000 + lot ordinal; fresh workload domains",
             "mode":if cli.accelerated {"accelerated-pilot"} else {"poisson-paced"},
             "producerMode":"bounded-concurrent-v1",
+            "fabricPostTimingMsSchema":["lotOrdinal","eventIndex","durationMs","success01"],
             "pacingMaxLagMs":cli.pacing_max_lag_ms,
             "prover":format!("{:?}",cli.prover).to_lowercase(),
             "lambdaEventsPerMin":cli.lambda_events_per_min, "durationMin":cli.duration_min, "seeds":cli.seeds,
@@ -750,8 +752,15 @@ fn spawn_fabric_producer(
                                 stats.record_offer(plan.ordinal, *due_ms,
                                     started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
                             }
-                            fabric.post_event(&event.event_bytes).map_err(|e| ("fabric", e.to_string()))?;
-                            counters.lock().unwrap().committed_events += 1;
+                            let post_started = Instant::now();
+                            let result = fabric.post_event(&event.event_bytes);
+                            let post_ms = post_started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                            {
+                                let mut stats = counters.lock().unwrap();
+                                stats.fabric_post_timing_ms.push([plan.ordinal, event_index as u64, post_ms, u64::from(result.is_ok())]);
+                                if result.is_ok() { stats.committed_events += 1; }
+                            }
+                            result.map_err(|e| ("fabric", e.to_string()))?;
                         }
                         counters.lock().unwrap().committed_lots += 1;
                         committed = true;
@@ -822,6 +831,7 @@ fn spawn_fabric_producer(
         let mut stats = counters.lock().unwrap();
         stats.producer_duration_sec = started.elapsed().as_secs_f64();
         stats.offered_timing_ms.sort_unstable();
+        stats.fabric_post_timing_ms.sort_unstable();
         outcome
     })
 }
@@ -1517,6 +1527,8 @@ mod tests {
         let counters = counters.lock().unwrap();
         assert_eq!((counters.offered_events, counters.committed_events, counters.readback_events),
                    (lot_count as usize * 8, lot_count as usize * 8, lot_count as usize * 8));
+        assert_eq!(counters.fabric_post_timing_ms.len(), lot_count as usize * 8);
+        assert!(counters.fabric_post_timing_ms.iter().any(|entry| entry[0] == 1 && entry[2] >= 100 && entry[3] == 1));
         if saturated {
             assert_eq!(received, vec![1]);
             assert_eq!(counters.saturated_lots, lot_count as usize - 1);
@@ -1623,6 +1635,8 @@ mod tests {
         assert!(!outcome.committed_lots.contains(&1));
         let counts = counters.lock().unwrap();
         assert_eq!((counts.offered_lots, counts.offered_events, counts.committed_events), (1, 2, 1));
+        assert_eq!(counts.fabric_post_timing_ms.len(), 2);
+        assert_eq!(counts.fabric_post_timing_ms.iter().map(|entry| entry[3]).collect::<Vec<_>>(), vec![1, 0]);
         assert_eq!(lot_terminal_status(false, counts.offered_timing_ms.iter().any(|row| row[0] == 1)), "failed");
     }
 
