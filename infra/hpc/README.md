@@ -16,6 +16,12 @@ the patched source and executable hashes, and pin the executable in the job's
 private SP1 home. Never overwrite a shared server executable or change the
 allocated CUDA mask to obtain a numeric socket name.
 
+For CUDA 12.9 or newer, also check and apply
+`sp1-gpu-server-6.4.0-cuda129-nvtx.patch`: CUDA 12.9 removed the legacy
+`nvToolsExt` library, while this SP1 release already includes NVTX3 headers.
+Record the hash of each applied patch and verify the complete build on the
+target CUDA host.
+
 Local tests of the selection and launch do not establish that a GPU proof used
 the allocated MIG device. Validate the paired binary, client, peer and device
 inside the same allocation before using benchmark results.
