@@ -164,7 +164,7 @@ class NativeHPCPlanning(unittest.TestCase):
                 registry_manifest_sha256=hashlib.sha256(json.dumps(policy).encode()).hexdigest())
             pilot = dict(protocolVersion=2, run=dict(sourceRevision='b' * 40, computeHost='h200node01',
                 prover='cuda', sourceDirty=False, mode='poisson-paced', durationMin=1, seeds=1, lambdaEventsPerMin=480,
-                pacingMaxLagMs=1000, producerMode='bounded-concurrent-v1'),
+                pacingMaxLagMs=1000, producerMode='event-concurrent-v2'),
                 formalComplete=False, evidenceClass='nonformal-partial',
                 nonformalReasons=['concurrent producer is not yet validated for formal E2',
                                   'formal workload requires 480 events/min, 60 minutes and exactly 30 seeds'],

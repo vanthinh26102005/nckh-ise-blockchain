@@ -86,7 +86,7 @@ def validate_inputs(c, phase, revision):
                        and run.get('pacingMaxLagMs') == c['pacing_max_lag_ms']
                        and value.get('formalComplete') is False
                        and value.get('evidenceClass') == 'nonformal-partial'
-                       and run.get('producerMode') == 'bounded-concurrent-v1'
+                       and run.get('producerMode') == 'event-concurrent-v2'
                        and sorted(value.get('nonformalReasons') or []) == sorted(PILOT_REASONS))
         if (c.get('pilot_reviewed') is not True or value.get('run', {}).get('sourceRevision') != revision
                 or value.get('run', {}).get('computeHost') != c['compute_host']

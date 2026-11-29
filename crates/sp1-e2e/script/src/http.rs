@@ -45,6 +45,29 @@ impl HttpEndpoint {
     }
 }
 
+/// Counting semaphore bounding concurrent commit-waiting Fabric posts.
+pub struct PostPermits { free: std::sync::Mutex<usize>, changed: std::sync::Condvar }
+
+impl PostPermits {
+    pub fn new(count: usize) -> Self { Self { free: std::sync::Mutex::new(count), changed: std::sync::Condvar::new() } }
+
+    /// Waits for a free slot; returns false if `stop` is raised first.
+    pub fn acquire(&self, stop: &std::sync::atomic::AtomicBool) -> bool {
+        let mut free = self.free.lock().unwrap();
+        while *free == 0 {
+            if stop.load(std::sync::atomic::Ordering::Acquire) { return false; }
+            free = self.changed.wait_timeout(free, Duration::from_millis(50)).unwrap().0;
+        }
+        *free -= 1;
+        true
+    }
+
+    pub fn release(&self) {
+        *self.free.lock().unwrap() += 1;
+        self.changed.notify_one();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FabricGateway(HttpEndpoint);
 
