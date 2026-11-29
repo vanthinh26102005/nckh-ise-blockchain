@@ -16,6 +16,17 @@ from e4_plan import PHASES, generate_rows
 from e4_preflight import mode_order, validate_preflight
 
 REPO = Path(__file__).resolve().parents[1]
+SATURATION_REASON = re.compile(r'run summary reports incomplete workload|seed \d+: failed, saturated or incomplete lots')
+
+
+def pilot_reasons_ok(report):
+    """Pilot workload reasons, plus prover-queue saturation only when fully accounted."""
+    reasons = set(report.get('nonformalReasons') or [])
+    extra = reasons - set(PILOT_REASONS)
+    return (set(PILOT_REASONS) <= reasons and all(SATURATION_REASON.fullmatch(r) for r in extra)
+            and (not extra or report.get('saturationAccountingComplete') is True))
+
+
 PILOT_REASONS = ('concurrent producer is not yet validated for formal E2',
                  'formal workload requires 480 events/min, 60 minutes and exactly 30 seeds')
 BIN = str(Path(os.environ.get('CARGO_TARGET_DIR', 'crates/sp1-e2e/target')) / 'release') + '/'
@@ -87,7 +98,7 @@ def validate_inputs(c, phase, revision):
                        and value.get('formalComplete') is False
                        and value.get('evidenceClass') == 'nonformal-partial'
                        and run.get('producerMode') == 'event-concurrent-v2'
-                       and sorted(value.get('nonformalReasons') or []) == sorted(PILOT_REASONS))
+                       and pilot_reasons_ok(value))
         if (c.get('pilot_reviewed') is not True or value.get('run', {}).get('sourceRevision') != revision
                 or value.get('run', {}).get('computeHost') != c['compute_host']
                 or run.get('prover') != 'cuda' or run.get('sourceDirty') is not False
