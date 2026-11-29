@@ -5,9 +5,12 @@ Run: python3 scripts/test_e4.py   (or `make e4-test`)
 """
 
 import copy
+import hashlib
 import importlib.util
 import json
 import random
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -28,7 +31,7 @@ e4_run = _load("e4_run")
 e4_analyze = _load("e4_analyze")
 e4_merge = _load("e4_merge")
 e4_preflight = _load("e4_preflight")
-from policy_test_fixtures import receipt
+from policy_test_fixtures import receipt, native_evidence
 
 
 PAIR = {"certificateRoot": "0x" + "11" * 32, "polygonCommitment": "0x" + "22" * 32}
@@ -47,6 +50,49 @@ def preflight_fixture():
 
 
 class TestPreflight(unittest.TestCase):
+    def test_preflight_keeps_public_measurements_without_copying_private_fixture(self):
+        record = preflight_fixture()
+        metrics = {"leafCompressedProofMs": [8.25, 11.75], "aggregateGroth16ProofMs": 20.5,
+                   "setupMs": 3.25, "registryAndWorkloadMs": 1.5, "witnessMs": [0.5, 0.75],
+                   "leafSerializedProofBytes": [1000, 1100], "aggregateProofBytes": 356,
+                   "aggregateCompressedProofMs": None, "groth16WrappingMs": None,
+                   "peakRssBytes": None, "phaseBoundary": "prove plus verify; wrapping unavailable",
+                   "leafProofPhases": [{"preparationMs": 1.0, "sdkProveMs": 6.0, "verifyAndPublicValuesMs": 1.25}],
+                   "aggregateProofPhases": {"preparationMs": 2.0, "sdkProveMs": 17.0, "verifyAndPublicValuesMs": 1.5}}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / "e3_epoch_gate"
+            binary.touch()
+            manifest = root / "policy.json"
+            manifest.write_text(json.dumps({"protocolVersion": 2, "acceptedPolicies": [PAIR]}))
+            def run(command, **kwargs):
+                if command[0] == str(binary.resolve()):
+                    events = int(command[command.index("--events-per-leaf") + 1])
+                    sample = next(row for row in record["samples"] if row["events"] == events)
+                    fixture = {**sample, **metrics, "protocolVersion": 2,
+                               "verificationKind": "sp1-groth16", "sourceRevision": "a" * 40,
+                               "proof": "private-test-proof", "witness": "private-test-witness"}
+                    Path(command[command.index("--out") + 1]).write_text(json.dumps(fixture))
+                    return e4_preflight.subprocess.CompletedProcess(command, 0)
+                fixture = json.loads(Path(kwargs["env"]["E3_FIXTURE"]).read_text())
+                return e4_preflight.subprocess.CompletedProcess(command, 0, json.dumps(fixture["receipt"]))
+            argv = ["e4_preflight", "--binary", str(binary), "--raw-dir", str(root / "private"),
+                    "--out", str(root / "preflight.json"), "--epoch-base", "10",
+                    "--git-commit", "a" * 40, "--policy-manifest", str(manifest)]
+            with patch.object(sys, "argv", argv), \
+                 patch.object(e4_preflight, "verify_topology", return_value={}), \
+                 patch.object(e4_preflight, "hardware_metadata", return_value=record["hardware"]), \
+                 patch.object(e4_preflight.subprocess, "run", side_effect=run):
+                e4_preflight.main()
+            output = json.loads((root / "preflight.json").read_text())
+            self.assertEqual(len(output["samples"]), 20)
+            for sample in output["samples"]:
+                self.assertEqual(sample.get("measurement"), metrics)
+                self.assertEqual(sample["leaf_ms"], 10.0)
+                self.assertEqual(sample["aggregate_ms"], 20.5)
+            self.assertNotIn("private-test-proof", json.dumps(output))
+            self.assertNotIn("private-test-witness", json.dumps(output))
+
     def test_cpu_gpu_requires_five_matching_repetitions_and_receipts(self):
         record = preflight_fixture()
         e4_preflight.validate_preflight(record)
@@ -144,9 +190,20 @@ class TestMockExecutor(unittest.TestCase):
                                           anchor_server="http://127.0.0.1:8546", prover="cpu")
         with patch.object(e4_run.subprocess, "run", side_effect=e4_run.subprocess.TimeoutExpired("cell", 300)):
             result = executor.run({"np": "125", "shipment": "16", "epoch_s": "30", "seed": "1"})
-        self.assertEqual(result["status"], "saturated")
+        self.assertEqual(result["status"], "censored")
+        self.assertIn("timed out", result["censor_reason"])
         self.assertIsNone(result["throughput_eps"])
         self.assertIsNone(result["completion_rate"])
+
+    def test_real_executor_keeps_measured_saturation(self):
+        class Completed:
+            stdout = '{"status":"saturated","censor_reason":"wall_time","epochs_completed":2,"queue_drained":false,"elapsed_s":300,"offered_events":100,"committed_events":50}\n'
+        executor = e4_run.RealE3Executor(300, binary="/tmp/e4_real_cell", fabric_gateway="http://127.0.0.1:8080",
+                                          anchor_server="http://127.0.0.1:8546", prover="cuda")
+        with patch.object(e4_run.subprocess, "run", return_value=Completed()):
+            result = executor.run({"np": "125", "shipment": "16", "epoch_s": "30", "seed": "1"})
+        self.assertEqual(result["status"], "saturated")
+        self.assertEqual(result["completion_rate"], 0.5)
 
 
 def _cell_record(cell_id, np_, sh, ep, seed, status="ok", epc=4, executor="real-e3", split_host=False):
@@ -163,6 +220,24 @@ def _cell_record(cell_id, np_, sh, ep, seed, status="ok", epc=4, executor="real-
 
 
 class TestAnalyzeValidation(unittest.TestCase):
+    def test_partial_analysis_never_emits_formal_figure_name_or_overwrites_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw, manifest, output = root / 'raw.jsonl', root / 'manifest.json', root / 'report'
+            record = _cell_record('c', 125, 16, 30, 0, executor='mock')
+            raw.write_text(json.dumps(record) + '\n')
+            manifest.write_text(json.dumps({'phase': 'screening', 'runs_total': 1, 'seeds_per_cell': 1, 'executor': 'mock'}))
+            command = [sys.executable, str(SCRIPTS / 'e4_analyze.py'), '--raw', str(raw), '--manifest', str(manifest),
+                       '--out-dir', str(output), '--allow-partial', '--no-figures']
+            subprocess.run(command, text=True, capture_output=True)
+            self.assertTrue((output / 'figure2-nonformal.tex').is_file())
+            self.assertFalse((output / 'figure2.tex').exists())
+            report = output / 'report.md'
+            before = report.read_bytes()
+            retry = subprocess.run(command, text=True, capture_output=True)
+            self.assertNotEqual(retry.returncode, 0)
+            self.assertEqual(report.read_bytes(), before)
+
     def _validate(self, records, manifest, require_real=False, require_single_host=False):
         cells = e4_analyze.aggregate_cells(records)
         return e4_analyze.validate(records, manifest, cells, require_real, require_single_host)
@@ -213,30 +288,207 @@ class TestAnalyzeValidation(unittest.TestCase):
         # saturated must not be dropped from the aggregate
         self.assertEqual(cells[0]["runs"], 1)
 
+    def test_audit_percentiles_separate_complete_and_partial_runs(self):
+        complete = _cell_record('c', 125, 64, 30, 0)
+        partial = _cell_record('c', 125, 64, 30, 1, status='censored', epc=2)
+        complete['audit_latency_ms'] = {**complete['audit_latency_ms'], 'p50': 10, 'p95': 15, 'p99': 20}
+        partial['audit_latency_ms'] = {**partial['audit_latency_ms'], 'p50': 100, 'p95': 150, 'p99': 200}
+        cell = e4_analyze.aggregate_cells([complete, partial])[0]
+        self.assertEqual(cell['audit_p99_ms'], 110)
+        self.assertEqual(cell['audit_p99_ok_ms'], 20)
+        self.assertEqual(cell['audit_p50_ok_ms'], 10)
+        self.assertEqual(cell['n_censored'], 1)
+
 
 class TestFormalCoverage(unittest.TestCase):
     def test_complete_predefined_screening_v2_records_pass_and_tampered_axes_fail(self):
         plan = list(e4_plan.generate_rows({"screening": e4_plan.PHASES["screening"]}))
         records = []
+        trace = [[0, i, i * 10, i * 10] for i in range(16)]
+        digest = hashlib.sha256(json.dumps([row[:3] for row in trace], separators=(',', ':')).encode()).hexdigest()
         for row in plan:
             record = _cell_record(row["cell_id"], row["np"], row["shipment"], row["epoch_s"], row["seed"])
             record.update(phase="screening", offered_events=16, committed_events=16, elapsed_s=60,
                           protocolVersion=2, verificationKind="sp1-groth16", workload_digest="a" * 64, registry_manifest_sha256="a" * 64,
-                          registryManifestSHA256="a"*64,sourceRevision="b"*40)
+                          registryManifestSHA256="a"*64,sourceRevision="b"*40, offerTimingMs=trace)
             record["trustedWorkload"]={"seed":row["seed"],"np":row["np"],"shipment":row["shipment"],"epoch_s":row["epoch_s"],"epochs":4,
-                "offeredEvents":16,"offeredShipments":1,"digest":"0x"+"a"*64}
+                "offeredEvents":16,"offeredShipments":1,"digest":"0x"+"a"*64,
+                "scheduleSha256":digest,"pacingMaxLagMs":125}
             record["transactions"] = [receipt(index=i,namespace=row["seed"]) for i in range(4)]
-            record["gas_used"] = {"count": 4, "mean": 100, "sum": 400}
-            record["calldata_bytes"] = {"count": 4, "mean": 100, "sum": 400}
+            record["gas_used"] = {"count": 4, "mean": 1000, "sum": 4000}
+            record["calldata_bytes"] = {"count": 4, "mean": 320, "sum": 1280}
             records.append(record)
         preflight = preflight_fixture()
         manifest = {"phase": "screening", "runs_total": 80, "seeds_per_cell": 1, "e3_gate_passed": True,
                     "protocolVersion": 2, "verificationKind": "sp1-groth16", "registry_manifest_sha256": "a" * 64,
                     "acceptedPolicies": [PAIR], "preflight_ab": preflight, "hardware": preflight["hardware"],
-                    "software":{"git_commit":"b"*40},"trustedWorkloads":[record["trustedWorkload"] for record in records]}
+                    "software":{"git_commit":"b"*40},"topology":{"prover":"cuda"},"trustedWorkloads":[record["trustedWorkload"] for record in records]}
+        catalog_bytes = json.dumps({'protocolVersion': 2, 'sourceRevision': 'b' * 40, 'acceptedPolicies': manifest['acceptedPolicies'],
+                                    'workloads': manifest['trustedWorkloads']}).encode()
+        catalog_hash = hashlib.sha256(catalog_bytes).hexdigest()
+        manifest['registry_manifest_sha256'] = preflight['registry_manifest_sha256'] = catalog_hash
+        for record in records:
+            record['registry_manifest_sha256'] = record['registryManifestSHA256'] = catalog_hash
         string_plan = [{key: str(value) for key, value in row.items()} for row in plan]
         errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan)
+        self.assertTrue(any('independent' in error for error in errors))
+        errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
         self.assertEqual(errors, [])
+        cpu_manifest = copy.deepcopy(manifest)
+        cpu_manifest['topology'] = {'prover': 'cpu'}
+        errors, _ = e4_analyze.validate(records, cpu_manifest, e4_analyze.aggregate_cells(records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('cuda' in error.lower() for error in errors))
+        from test_e2_real_analyze import complete_fixture
+        readiness = complete_fixture(seeds=1, lots_per_seed=1)[0][0]['preflight']
+        readiness['topology'] = native_evidence()
+        runtime_records = copy.deepcopy(records)
+        for item in runtime_records:
+            item['runtimePreflight'] = copy.deepcopy(readiness)
+            item['topologyEvidence'] = copy.deepcopy(readiness['topology'])
+            item['gpuAllocation'] = {'cudaVisibleDevices': 'MIG-fixture', 'slurmJobId': '123'}
+        runtime_manifest = copy.deepcopy(manifest)
+        runtime_manifest['preflight_ab'] = None
+        runtime_manifest['hardware'] = readiness['hardware']
+        runtime_manifest['topology'] = {'prover': 'cuda'}
+        runtime_manifest['software']['sp1_version'] = readiness['software']['sp1_version']
+        runtime_manifest['software']['anvil_version'] = readiness['topology']['anvilClientVersion']
+        errors, _ = e4_analyze.validate(runtime_records, runtime_manifest, e4_analyze.aggregate_cells(runtime_records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertEqual(errors, [])
+        runtime_records[0]['runtimePreflight']['hardware']['gpu_model_driver'] = None
+        errors, _ = e4_analyze.validate(runtime_records, runtime_manifest, e4_analyze.aggregate_cells(runtime_records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('preflight' in error.lower() for error in errors))
+        runtime_records[0]['runtimePreflight'] = copy.deepcopy(readiness)
+        runtime_records[0]['gpuAllocation']['slurmJobId'] = '999'
+        errors, _ = e4_analyze.validate(runtime_records, runtime_manifest, e4_analyze.aggregate_cells(runtime_records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('gpu allocation' in error.lower() for error in errors))
+        runtime_records[0]['gpuAllocation']['slurmJobId'] = '123'
+        runtime_manifest['topology']['prover'] = 'cpu'
+        errors, _ = e4_analyze.validate(runtime_records, runtime_manifest, e4_analyze.aggregate_cells(runtime_records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('cuda' in error.lower() for error in errors))
+        runtime_manifest['topology']['prover'] = 'cuda'
+        runtime_records[0]['runtimePreflight']['software']['sp1_version'] = 'wrong-version'
+        errors, _ = e4_analyze.validate(runtime_records, runtime_manifest, e4_analyze.aggregate_cells(runtime_records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('preflight' in error.lower() for error in errors))
+        with tempfile.TemporaryDirectory() as directory:
+            shard_paths = []
+            for index, record in enumerate(records):
+                shard = Path(directory) / str(index); shard.mkdir()
+                sample = copy.deepcopy(record)
+                sample['runtimePreflight'] = copy.deepcopy(readiness)
+                sample['runtimePreflight']['topology']['jobId'] = str(1000 + index)
+                sample['topologyEvidence'] = copy.deepcopy(sample['runtimePreflight']['topology'])
+                sample['gpuAllocation'] = {'cudaVisibleDevices': 'MIG-fixture', 'slurmJobId': str(1000 + index)}
+                raw = shard / 'raw.jsonl'; raw.write_text(json.dumps(sample) + '\n')
+                (shard / 'manifest.json').write_text(json.dumps({**runtime_manifest, 'runs_total': 1, 'executor': 'real-e3'}))
+                shard_paths.append(raw)
+            merged, _ = e4_merge.merge(string_plan, shard_paths, 'screening', policy_manifest_bytes=catalog_bytes)
+            self.assertEqual(len({r['runtimePreflight']['topology']['jobId'] for r in merged}), 80)
+        censored_without_trace = copy.deepcopy(records)
+        censored_without_trace[0].update(status='censored', censor_reason='stopped early', offerTimingMs=None)
+        errors, warnings = e4_analyze.validate(censored_without_trace, manifest, e4_analyze.aggregate_cells(censored_without_trace), True, True, string_plan,
+                                               policy_manifest_bytes=catalog_bytes)
+        self.assertEqual(errors, [])
+        self.assertTrue(any('pacing' in warning for warning in warnings))
+        failed_run = copy.deepcopy(records)
+        failed_run[0].update(status='censored', censor_reason='binary failed to start',
+                             epochs_completed=0, transactions=[], sourceRevision=None,
+                             registryManifestSHA256=None, elapsed_s=None,
+                             offered_events=None, committed_events=None,
+                             throughput_eps=None, completion_rate=None)
+        errors, _ = e4_analyze.validate(failed_run, manifest, e4_analyze.aggregate_cells(failed_run), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('provenance differs' in error for error in errors))
+        censored_run = copy.deepcopy(records)
+        censored_run[0].update(status='censored', censor_reason='stopped early',
+                               epochs_completed=0, transactions=[], workload_digest='c' * 64)
+        errors, _ = e4_analyze.validate(censored_run, manifest, e4_analyze.aggregate_cells(censored_run), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('actual workload differs' in error for error in errors))
+        censored_run = copy.deepcopy(records)
+        censored_run[0].update(status='censored', censor_reason='stopped during drain')
+        censored_run[0]['transactions'][0]['status'] = 0
+        errors, _ = e4_analyze.validate(censored_run, manifest, e4_analyze.aggregate_cells(censored_run), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('successful Anvil' in error for error in errors))
+        censored_run = copy.deepcopy(records)
+        censored_run[0].update(status='censored', censor_reason='stopped during drain')
+        censored_run[0]['gas_used']['sum'] = 1
+        errors, _ = e4_analyze.validate(censored_run, manifest, e4_analyze.aggregate_cells(censored_run), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('gas_used' in error and 'receipt' in error for error in errors))
+        records[0]['gas_used']['sum'] = 1
+        errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('gas_used' in error and 'receipt' in error for error in errors))
+        records[0]['gas_used']['sum'] = 4000
+        records[0]['calldata_bytes']['sum'] = 1
+        errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('calldata_bytes' in error and 'receipt' in error for error in errors))
+        records[0]['calldata_bytes']['sum'] = 1280
+        wrong_catalog = json.loads(catalog_bytes)
+        wrong_catalog['sourceRevision'] = 'c' * 40
+        wrong_bytes = json.dumps(wrong_catalog).encode()
+        altered_manifest = copy.deepcopy(manifest)
+        altered_manifest['registry_manifest_sha256'] = hashlib.sha256(wrong_bytes).hexdigest()
+        errors, _ = e4_analyze.validate(records, altered_manifest, e4_analyze.aggregate_cells(records), True, True, string_plan,
+                                       policy_manifest_bytes=wrong_bytes)
+        self.assertTrue(any('catalog' in error and 'revision' in error for error in errors))
+        with tempfile.TemporaryDirectory() as directory:
+            shard_paths = []
+            shard_manifest = {**manifest, 'runs_total': 1, 'executor': 'real-e3'}
+            for index, record in enumerate(records):
+                shard = Path(directory) / str(index)
+                shard.mkdir()
+                sample = copy.deepcopy(record)
+                if index == 0:
+                    sample.update(status='censored', censor_reason='synthetic pacing failure',
+                                  epochs_completed=2, queue_drained=False, transactions=sample['transactions'][:2])
+                    sample['gas_used'] = {'count': 2, 'mean': 1000, 'sum': 2000}
+                    sample['calldata_bytes'] = {'count': 2, 'mean': 320, 'sum': 640}
+                raw = shard / 'raw.jsonl'
+                raw.write_text(json.dumps(sample) + '\n')
+                (shard / 'manifest.json').write_text(json.dumps(shard_manifest))
+                shard_paths.append(raw)
+            merged, merged_manifest = e4_merge.merge(string_plan, shard_paths, 'screening',
+                                                       policy_manifest_bytes=catalog_bytes)
+            self.assertEqual(len(merged), 80)
+            self.assertEqual(merged_manifest['runs_total'], 80)
+            self.assertEqual(sum(row['status'] == 'censored' for row in merged), 1)
+            with self.assertRaisesRegex(ValueError, 'catalog'):
+                e4_merge.merge(string_plan, shard_paths, 'screening', policy_manifest_bytes=catalog_bytes + b' ')
+        records[0]['audit_latency_ms'] = {**records[0]['audit_latency_ms'], 'count': 2}
+        errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('shipment/audit' in error for error in errors))
+        records[0]['audit_latency_ms'] = {**records[0]['audit_latency_ms'], 'count': 1}
+        records[0]['trustedWorkload']['pacingMaxLagMs'] = 1000
+        errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('independent trusted catalog' in error for error in errors))
+        records[0]['trustedWorkload']['pacingMaxLagMs'] = 125
+        saved = records[0].pop('offerTimingMs')
+        errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertTrue(any('offer trace' in error for error in errors))
+        records[0]['offerTimingMs'] = saved
+        preflight['topologyEvidence'] = native_evidence()
+        for record in records:
+            record['topologyEvidence'] = native_evidence()
+        errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan,
+                                       policy_manifest_bytes=catalog_bytes)
+        self.assertEqual(errors, [])
+        records[0]['topologyEvidence']['fabricProcesses'].pop('peer2')
+        errors, _ = e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, string_plan)
+        self.assertTrue(any('native' in error for error in errors))
+        records[0]['topologyEvidence'] = native_evidence()
         records[0]["sourceRevision"]="c"*40
         errors,_=e4_analyze.validate(records,manifest,e4_analyze.aggregate_cells(records),True,True,string_plan)
         self.assertTrue(any("provenance differs" in error for error in errors))
@@ -251,6 +503,20 @@ class TestFormalCoverage(unittest.TestCase):
 
 
 class TestMerge(unittest.TestCase):
+    def test_merge_passes_independent_catalog_to_formal_validation(self):
+        row = {'phase': 'screening', 'run_id': 'cell#s7', 'cell_id': 'cell',
+               'np': '125', 'shipment': '16', 'epoch_s': '30', 'seed': '7'}
+        record = _cell_record('cell', 125, 16, 30, 7)
+        record['phase'] = 'screening'
+        with tempfile.TemporaryDirectory() as directory:
+            raw = Path(directory) / 'raw.jsonl'
+            raw.write_text(json.dumps(record) + '\n')
+            raw.with_name('manifest.json').write_text(json.dumps({'runs_total': 1, 'executor': 'real-e3'}))
+            with patch.object(e4_merge, 'validate', return_value=([], [])) as validate:
+                merged, _ = e4_merge.merge([row], [raw], 'screening', policy_manifest_bytes=b'catalog')
+            self.assertEqual(merged[0]['run_id'], 'cell#s7')
+            self.assertEqual(validate.call_args.kwargs['policy_manifest_bytes'], b'catalog')
+
     def test_requires_all_shards(self):
         row = {"phase": "screening", "run_id": "one", "cell_id": "cell",
                "np": "125", "shipment": "16", "epoch_s": "30", "seed": "7"}

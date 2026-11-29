@@ -58,6 +58,12 @@ const send = (response, status, value) => {
   response.end(body);
 };
 
+const sendEstimated = async (method, ...args) => {
+  // Reject a reverted call before NonceManager reserves a nonce for an unsent transaction.
+  const gasLimit = await method.estimateGas(...args);
+  return method(...args, { gasLimit });
+};
+
 const anchorProof = async (body) => {
   const epochId = BigInt(String(body.epochId));
   const expectedOldRoot = bytes32(body.oldNullifierRoot, "oldNullifierRoot");
@@ -76,7 +82,7 @@ const anchorProof = async (body) => {
   const currentRoot = (await anchor.nullifierRoot()).toLowerCase();
   if (currentRoot !== expectedOldRoot) throw new Error("anchor nullifier root does not match the next proof");
 
-  const tx = await anchor.verifyAndAnchor(epochId, expectedOldRoot, body.publicValues, body.proof);
+  const tx = await sendEstimated(anchor.verifyAndAnchor, epochId, expectedOldRoot, body.publicValues, body.proof);
   const receipt = await tx.wait();
   if (receipt.status !== 1) throw new Error("Anvil transaction was not mined successfully");
   const newRoot = (await anchor.nullifierRoot()).toLowerCase();
@@ -120,7 +126,7 @@ const anchorEpochProof = async (body) => {
   if (provedEpoch !== epochId || provedRoot.toLowerCase() !== expectedRoot) {
     throw new Error("requested epoch or root disagrees with aggregate public values");
   }
-  const tx = await epochAnchor.verifyAndAnchor(epochId, expectedRoot, body.publicValues, body.proof);
+  const tx = await sendEstimated(epochAnchor.verifyAndAnchor, epochId, expectedRoot, body.publicValues, body.proof);
   const receipt = await tx.wait();
   if (receipt.status !== 1 || (await epochAnchor.nullifierRoot()).toLowerCase() !== newRoot.toLowerCase()) {
     throw new Error("Anvil did not apply the proved epoch root");
@@ -142,7 +148,7 @@ const anchorShipmentHash = async (body) => {
   if (!Number.isInteger(eventCount) || eventCount < 1 || eventCount > 128) {
     throw new Error("eventCount must be 1..128");
   }
-  const tx = await shipmentHashAnchor.anchor(shipmentId, digest, eventCount);
+  const tx = await sendEstimated(shipmentHashAnchor.anchor, shipmentId, digest, eventCount);
   const receipt = await tx.wait();
   if (receipt.status !== 1 || (await shipmentHashAnchor.shipmentDigests(shipmentId)).toLowerCase() !== digest) {
     throw new Error("Anvil did not store the shipment digest");
@@ -163,7 +169,7 @@ const mintAdaptedToken = async (body) => {
   }
   const values = decodeValues(body.publicValues);
   requireAllowed(values, "leaf", policies);
-  const tx = await adaptedTokenAnchor.verifyAndMint(body.publicValues, body.proof);
+  const tx = await sendEstimated(adaptedTokenAnchor.verifyAndMint, body.publicValues, body.proof);
   const receipt = await tx.wait();
   if (receipt.status !== 1) throw new Error("adapted token transaction failed");
   return { ...validationMetadata(values), programVKey: adaptedPolicyVKey, status: receipt.status, registry: registryAddress,

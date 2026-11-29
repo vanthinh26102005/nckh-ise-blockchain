@@ -271,12 +271,23 @@ PY
 
 Submit **prepare** với helper ở bước5/6, thay phase. Phase này build/setup và cấp snapshots **trước đo**, không tạo proof: hai workloads A/B8/64,30E3 workloads và350E4 workloads; giữ gate snapshot cùng keys. Có thể mất thời gian; chọn đủ budget/cache. Output mới có `catalog.json`, `e3-plan.csv`, `e4-plan.csv` và350-run plan summary.
 
+Trước khi chuẩn bị toàn catalog, xác định và ghi `pacing_max_lag_ms` vào config. Giá trị phải là số nguyên không âm nhỏ hơn thời lượng của mọi workload; generator ghi giá trị này cùng hash lịch vào từng workload. Không có ngưỡng nghiên cứu mặc định: có thể dùng pilot để thiết kế, nhưng phải chọn và giải thích tiêu chí trước khi thu thập campaign chính thức. Ngưỡng trong test chỉ là dữ liệu tổng hợp. Một thay đổi source cần gate, catalog và A/B preflight khớp revision mới; không tái sử dụng catalog khác revision chỉ vì keys giống nhau.
+
+```sh
+python3 - "$HPC_CONFIG" "$HPC_PACING_MAX_LAG_MS" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1]); c = json.loads(p.read_text()); c['pacing_max_lag_ms'] = int(sys.argv[2])
+p.write_text(json.dumps(c, indent=2) + '\n')
+PY
+```
+
 ```sh
 read -r -p 'Time budget chuẩn bị catalog: ' HPC_TIME
 prepare_job prepare "$HPC_TIME"
 ```
 
-Submit/monitor như bước6 và review. Sau prepare thành công, đặt `policy_manifest` trong config tới **`.../JOBID-prepare/output/catalog.json`** (không dùng gate-policy cho toàn campaign). Catalog giữ cố định cho A/B/E3/E4 để digest/snapshot nhất quán.
+Submit/monitor như bước6 và review. Sau prepare thành công, đặt `policy_manifest` trong config tới **`.../JOBID-prepare/output/catalog.json`** (không dùng gate-policy cho toàn campaign). Catalog giữ cố định cho E3/E4 để digest/snapshot nhất quán.
 
 ```sh
 read -r -p 'Đường tuyệt đối catalog.json đã review: ' CATALOG
@@ -286,11 +297,9 @@ from pathlib import Path
 p = Path(sys.argv[1]); c = json.loads(p.read_text()); c['policy_manifest'] = sys.argv[2]
 p.write_text(json.dumps(c, indent=2) + '\n')
 PY
-read -r -p 'Time budget A/B preflight: ' HPC_TIME
-prepare_job preflight "$HPC_TIME"
 ```
 
-Submit/monitor riêng. A/B chạy20samples =8/64events×CPU/CUDA×5repetitions, reuse cùng witness, SP1 verification và receipts thật; cùng compute host/source/catalog. Review `.../JOBID-preflight/output/ab-preflight.json`; đặt config `preflight` tới file này trước E4. Không tự điền timings để vượt gate.
+Không cần so sánh A/B CPU/GPU cho E4. Với native Slurm, mỗi allocation E4 tự ghi `e4-preflight.json`, kiểm tra host, source, topology, CUDA visibility và Slurm job ID; runner yêu cầu gate SP1 thực và catalog cùng source. CUDA visibility chỉ cho biết cấu hình, không tự chứng minh GPU đã thực hiện proof. Lưu record allocation cùng mỗi shard và kiểm tra log/proof thật. Lối A/B cũ vẫn tồn tại cho evidence lịch sử; không tạo số liệu A/B giả.
 
 ## 8. E1–E4: một job tại một thời điểm
 
@@ -301,9 +310,10 @@ Mỗi lần: sửa selectors trong config → xem command plan → `prepare_job 
 | `e1` | `e1_mode=base`, depth6/16 | C1–C5×8/16/32/64×30seed, strict analyzer, production FRI | `e1/base/depthN/raw.csv` và analyzer metadata/report |
 | `e1` | `e1_mode=wrapper`, depth6/16 | Wrapper n8/64×10seed, feature recursion, strict analyzer | `e1/wrapper/depthN/raw.csv` và report |
 | `e2-pilot` | gate đã review; CUDA | Manifest E2 riêng, topology provenance,480events/min×1min×1seed accelerated | `e2-policy.json`, `e2-preflight.json`, raw JSONL, `e2-analysis.json` |
+| `e2-paced-pilot` | gate cùng revision, CUDA và `pacing_max_lag_ms` | 480events/min×1min×1seed phát theo lịch; chỉ diagnostic | `e2-policy.json`, `e2-preflight.json`, trace trong raw, báo cáo nonformal |
 | `e2` | `pilot_report` và `pilot_reviewed=true` sau review | Manifest E2 mới giữrunId/schedule;480/min×60min×30seed paced, real runner/analyzer | raw failures/terminal accounting, analysis và receipts |
 | `e3` | `e3_seed=0..29`, `e3_mode` theo plan | Một mode/seed,125producers, shipment64,60epochs×60s, fresh ledger | `isolation.json`, `e3-cell.json`, roots/receipt/censor metadata |
-| `e4` | `e4_phase=screening/confirmation`, index0..79/0..269 | Một planned real cell,4epochs, gate+A/B preflight đúnghost/source/catalog | `raw.jsonl`, `manifest.json` và receipt metrics |
+| `e4` | `e4_phase=screening/confirmation`, index0..79/0..269 | Một planned real cell,4epochs, gate+catalog cùng source và runtime preflight theo allocation | `e4-preflight.json`, `raw.jsonl`, `manifest.json` và receipt metrics |
 
 Ví dụ chỉ sinh script E3, chưa submit:
 
@@ -320,6 +330,10 @@ E2 formal tối thiểu30giờ producer + setup/drain/proving; generator từ ch
 
 E2 GPU pilot phải có ít nhất một anchored lot, matching source/host/proverCUDA/axes; review counters/saturation/terminals và runtime trước khi đặt `pilot_reviewed=true`. Chỉ có rawfile hoặc exit0 không đủ chứng minh workload đầy đủ.
 
+Với E2 `bounded-concurrent-v1`, thời gian chờ queue của mỗi lot bắt đầu sau Fabric readback, bao gồm thời gian chờ các lot trước được release; khi được release, lot luôn thử vào queue một lần kể cả nếu ngân sách chờ đã hết. Analyzer vẫn đánh dấu producer này nonformal cho đến khi được xác minh trên hệ thống thực.
+
+Pilot paced không thay thế gate accelerated hiện được `e2` yêu cầu, cũng không chứng minh throughput ổn định. Khi E2 runner trả nonzero sau khi đã tạo raw, candidate thử ghi `e2-analysis-partial.json` và vẫn giữ lỗi job. Nếu tiến trình bị kill hoặc raw cắt dở, giữ nguyên bản gốc và phân tích/phục hồi riêng; không gọi kết quả đó là formal. E3/E4 ghi trace theo danh tính sự kiện và thời điểm phía ứng dụng ngay trước lời gọi Fabric, không phải timestamp server; phân tích chính thức yêu cầu đối chiếu trace với catalog và ngưỡng đã ghi. Với shipment chia nhiều proof, chỉ lấy một mẫu audit từ acknowledgement cuối đến receipt cuối. Run có trace thiếu hoặc vi phạm pacing được giữ và đánh dấu censored.
+
 ## 9. Collect, analyze đầy đủ và gửi report
 
 Giữ toàn bộ failed/censored/saturated records. `job-result.json.executionComplete` là trạng thái orchestration; `formalComplete=false` vẫn giữ cho đến khi campaign coverage/analyzer đạt. Một gate hoặc một cell không đủ paper evidence.
@@ -328,26 +342,31 @@ E3: sau120cells, copy **chỉ** `e3-cell.json` sang một directory ngoài Git v
 
 ```sh
 python3 scripts/e3_analyze.py --raw-dir "$HPC_ROOT/collected/e3" \
+  --policy-manifest "$CATALOG" \
   --out "$HPC_ROOT/collected/e3-comparison.json"
 ```
 
-Thiếu cells chỉ dùng `--allow-partial` để xem pilot/completion, không p-values formal. E4: giữ mỗi shard `raw.jsonl`+`manifest.json` trong directory riêng dưới `collected/e4/PHASE/`; cùng catalog/gate/preflight và hardware. Chọn plan CSV do prepare tạo, rồi:
+Thiếu cells chỉ dùng `--allow-partial` để xem pilot/completion, không p-values formal. E4: giữ mỗi shard `raw.jsonl`+`manifest.json` trong directory riêng dưới `collected/e4/PHASE/`; cùng catalog/gate và hardware, giữ runtime preflight riêng của từng allocation. Chọn plan CSV do prepare tạo, rồi:
 
 ```sh
 read -r -p 'Đường e4-plan.csv đã review: ' E4_PLAN
 read -r -p 'Phase merge (screening/confirmation): ' E4_PHASE
 python3 scripts/e4_merge.py --phase "$E4_PHASE" --plan "$E4_PLAN" \
+  --policy-manifest "$CATALOG" \
   --shard-root "$HPC_ROOT/collected/e4/$E4_PHASE" \
   --out "$HPC_ROOT/collected/e4/$E4_PHASE-merged.jsonl" \
   --manifest-out "$HPC_ROOT/collected/e4/$E4_PHASE-merged-manifest.json"
 python3 scripts/e4_analyze.py \
   --raw "$HPC_ROOT/collected/e4/$E4_PHASE-merged.jsonl" \
   --manifest "$HPC_ROOT/collected/e4/$E4_PHASE-merged-manifest.json" \
+  --policy-manifest "$CATALOG" \
   --out-dir "$HPC_ROOT/collected/e4/$E4_PHASE-analysis" \
   --require-real --require-single-host
 ```
 
 Nếu missing/duplicate/source/host/manifest mismatch, sửa collection hoặc rerun thiếu, không bỏ validator. Gas/calldata báo theo shipment; receipt gas và dated price scenarios chỉ là estimates, không phí mainnet đã trả. PathB circuit costs không tương đương toàn PathA.
+
+Chọn output directory mới hoặc rỗng để giữ các báo cáo cũ. Chỉ phân tích formal đầy đủ mới tạo `figure2.tex`; pilot, mock hoặc kết quả không đạt validator tạo `figure2-nonformal.tex` và không dùng làm hình kết quả paper.
 
 Bàn giao cho nhóm: sourceSHA, config public, toolchain/images, `.out/.err`, gate/preflight/manifests, resource report, analyzer summaries và raw checksums/location. **Không upload nguyên runtime:** witness, nullifier/signing keys, Fabric crypto và private disclosure archives giữ riêng. Public report/metadata chọn lọc mới đưa vào PR.
 

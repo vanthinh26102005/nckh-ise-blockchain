@@ -13,8 +13,8 @@ Two executors:
 Measurement rules enforced here (issue #22):
   * Each run targets exactly 4 complete epochs.
   * When injection stops, the queue must drain before finalizing.
-  * If wall-time is hit, the run is marked 'saturated' (never dropped/replaced).
-  * Other infra cuts -> 'censored'.
+  * A measured wall-time limit is marked 'saturated' (never dropped/replaced).
+  * A supervisor timeout or other infra cut is 'censored'.
 
 Stdlib only. Timestamps are passed in via --created-at (scripts avoid wall-clock
 so runs are reproducible / resumable).
@@ -31,8 +31,10 @@ import socket
 import subprocess
 import statistics
 from pathlib import Path
+from e3_e4_pacing import classify_pacing
 from urllib.parse import urlparse
-from e4_preflight import policy_manifest, validate_preflight, validate_receipt
+from e4_preflight import policy_manifest, validate_preflight, validate_receipt, validate_topology_record, verify_topology
+from e2_preflight import validate_record as validate_runtime_preflight
 
 LAMBDA_EVENTS_PER_MIN = 3.84
 EPOCHS_TARGET = 4
@@ -203,7 +205,7 @@ class RealE3Executor:
                  binary=None, fabric_gateway=None, anchor_server=None, prover="cpu"):
         self.wall_time_s = wall_time_s
         self.split_host = split_host
-        self.e3_manifest_ref = e3_manifest_ref
+        self.e3_manifest_ref = str(e3_manifest_ref) if e3_manifest_ref is not None else None
         self.binary = binary
         self.fabric_gateway = fabric_gateway
         self.anchor_server = anchor_server
@@ -220,7 +222,7 @@ class RealE3Executor:
                                     timeout=wall + 600)
             measured = json.loads(result.stdout.strip().splitlines()[-1])
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
-            measured = {"status": "saturated" if isinstance(exc, subprocess.TimeoutExpired) else "censored",
+            measured = {"status": "censored",
                         "censor_reason": str(exc),
                         "epochs_completed": 0, "queue_drained": False, "elapsed_s": None,
                         "offered_events": None, "committed_events": None}
@@ -248,6 +250,7 @@ class RealE3Executor:
             "host": measured.get("host"), "rng": measured.get("rng"),
             "protocolVersion": measured.get("protocolVersion"), "verificationKind": measured.get("verificationKind"),
             "workload_digest": measured.get("workload_digest"), "registryPair": measured.get("registryPair"),
+            "offerTimingMs": measured.get("offerTimingMs"),
             "registryManifestSHA256": measured.get("registryManifestSHA256"),
             "sourceRevision": measured.get("sourceRevision"),
         }
@@ -305,14 +308,16 @@ def build_manifest(phase, rows, executor, args):
             "l1": "anvil",
             "prover": "mock" if executor.name == "mock" else args.prover,
         },
-        "preflight_ab": args.preflight,
+        "preflight_ab": args.preflight if not getattr(args, 'runtime_preflight', None) else None,
+        "topologyEvidence": getattr(args, 'topology', None),
         "e3_gate_passed": args.gate is not None,
         "e3_manifest_ref": getattr(executor, "e3_manifest_ref", None),
         "software": {
             "git_commit": args.git_commit,
-            "sp1_version": args.preflight.get("sp1SdkVersion") if args.preflight else None,
-            "fabric_images": args.preflight.get("topologyEvidence", {}).get("fabricContainers") if args.preflight else None,
-            "anvil_version": args.preflight.get("topologyEvidence", {}).get("anvilClientVersion") if args.preflight else None,
+            "sp1_version": (args.preflight.get('software', {}).get('sp1_version') if args.runtime_preflight else args.preflight.get("sp1SdkVersion")) if args.preflight else None,
+            "fabric_images": (args.preflight.get('topology', {}) if args.runtime_preflight else args.preflight.get('topologyEvidence', {})).get('fabricContainers') if args.preflight else None,
+            "fabric_preflight_processes": None if args.runtime_preflight else args.preflight.get("topologyEvidence", {}).get("fabricProcesses") if args.preflight else None,
+            "anvil_version": (args.preflight.get('topology', {}) if args.runtime_preflight else args.preflight.get('topologyEvidence', {})).get('anvilClientVersion') if args.preflight else None,
         },
     }
 
@@ -329,8 +334,10 @@ def main():
     parser.add_argument("--real-binary", type=Path)
     parser.add_argument("--fabric-gateway", default="http://127.0.0.1:8080")
     parser.add_argument("--anchor-server", default="http://127.0.0.1:8546")
+    parser.add_argument("--anvil-rpc", default="http://127.0.0.1:8545")
     parser.add_argument("--e3-gate-manifest", type=Path)
     parser.add_argument("--preflight-ab", type=Path)
+    parser.add_argument("--runtime-preflight", type=Path)
     parser.add_argument("--policy-manifest", type=Path)
     parser.add_argument("--created-at", default="1970-01-01T00:00:00Z",
                         help="ISO-8601 run timestamp (pass real time from the shell).")
@@ -362,6 +369,8 @@ def main():
     args.gate = None
     args.preflight = None
     if args.executor == "real-e3":
+        if args.prover != 'cuda':
+            parser.error('real E4 requires CUDA prover')
         if not args.git_commit or len(args.git_commit) < 7:
             parser.error("--git-commit is required for real-e3")
         if not args.real_binary or not args.real_binary.is_file():
@@ -391,32 +400,57 @@ def main():
             parser.error("E3 gate manifest must contain a passed Anvil receipt")
         if args.gate.get("gitCommit") != args.git_commit:
             parser.error("E3 gate and E4 run must use the same Git commit")
-        if not args.preflight_ab or not args.preflight_ab.is_file():
+        if args.runtime_preflight:
+            args.preflight = json.loads(args.runtime_preflight.read_text())
+            try:
+                validate_runtime_preflight(args.preflight)
+            except ValueError as error:
+                parser.error(str(error))
+            if (args.preflight['sourceRevision'] != args.git_commit
+                    or args.preflight['computeHost'] != socket.gethostname()):
+                parser.error('runtime preflight source or host differs from this E4 allocation')
+            args.topology = verify_topology(args.fabric_gateway, args.anvil_rpc)
+            validate_topology_record(args.topology, args.git_commit, socket.gethostname())
+            if args.topology != args.preflight['topology']:
+                parser.error('runtime preflight topology differs from the current E4 allocation')
+            args.gpu_allocation = {'cudaVisibleDevices': os.environ.get('CUDA_VISIBLE_DEVICES'),
+                                   'slurmJobId': os.environ.get('SLURM_JOB_ID')}
+            if (not (args.gpu_allocation['cudaVisibleDevices'] or '').strip() or args.gpu_allocation['cudaVisibleDevices'].strip() == '-1'
+                    or not (args.gpu_allocation['slurmJobId'] or '').isdigit()
+                    or args.gpu_allocation['slurmJobId'] != args.topology.get('jobId')):
+                parser.error('runtime E4 requires the current Slurm GPU allocation and visible CUDA device')
+        elif not args.preflight_ab or not args.preflight_ab.is_file():
             parser.error("--preflight-ab is required for real-e3")
-        args.preflight = json.loads(args.preflight_ab.read_text())
-        try:
-            validate_preflight(args.preflight)
-        except ValueError as error:
-            parser.error(str(error))
-        if args.preflight.get("registry_manifest_sha256") != args.registry_manifest_sha256:
-            parser.error("E4 run and preflight must use the same trusted policy manifest")
-        metrics = ("leaf8_cpu_ms", "leaf8_gpu_ms", "leaf64_cpu_ms", "leaf64_gpu_ms",
-                   "aggregate2_cpu_ms", "aggregate2_gpu_ms")
-        if any(type(args.preflight.get(metric)) not in (int, float)
-               or not math.isfinite(args.preflight[metric])
-               or args.preflight[metric] <= 0 for metric in metrics):
-            parser.error("preflight A/B must have six measured CPU/GPU timing fields")
-        if args.preflight.get("gitCommit") != args.git_commit:
-            parser.error("E4 preflight and run must use the same Git commit")
-        if args.preflight.get("computeHost") != socket.gethostname():
-            parser.error("E4 run must use the same compute host as CPU/GPU preflight")
-        required_containers = {
-            "e2-orderer1.example.com", "e2-orderer2.example.com", "e2-orderer3.example.com",
-            "e2-peer0.org1.example.com", "e2-peer0.org2.example.com",
-        }
-        evidence = args.preflight.get("topologyEvidence", {})
-        if set(evidence.get("fabricContainers", {})) != required_containers or not evidence.get("anvilChainId"):
-            parser.error("E4 preflight is missing observed Fabric/Anvil topology evidence")
+        else:
+            args.preflight = json.loads(args.preflight_ab.read_text())
+        if not args.runtime_preflight:
+            try:
+                validate_preflight(args.preflight)
+            except ValueError as error:
+                parser.error(str(error))
+            if args.preflight.get("registry_manifest_sha256") != args.registry_manifest_sha256:
+                parser.error("E4 run and preflight must use the same trusted policy manifest")
+            metrics = ("leaf8_cpu_ms", "leaf8_gpu_ms", "leaf64_cpu_ms", "leaf64_gpu_ms",
+                       "aggregate2_cpu_ms", "aggregate2_gpu_ms")
+            if any(type(args.preflight.get(metric)) not in (int, float)
+                   or not math.isfinite(args.preflight[metric])
+                   or args.preflight[metric] <= 0 for metric in metrics):
+                parser.error("preflight A/B must have six measured CPU/GPU timing fields")
+            if args.preflight.get("gitCommit") != args.git_commit:
+                parser.error("E4 preflight and run must use the same Git commit")
+            if args.preflight.get("computeHost") != socket.gethostname():
+                parser.error("E4 run must use the same compute host as CPU/GPU preflight")
+            evidence = args.preflight.get("topologyEvidence", {})
+            try:
+                validate_topology_record(evidence, args.git_commit, socket.gethostname())
+            except ValueError as error:
+                parser.error(str(error))
+            args.topology = evidence
+            if evidence.get('runtime') == 'native':
+                args.topology = verify_topology(args.fabric_gateway, args.anvil_rpc)
+                validate_topology_record(args.topology, args.git_commit, socket.gethostname())
+                if args.topology.get('runtime') != 'native':
+                    parser.error('native E4 requires a live native topology in this allocation')
         local = {"localhost", "127.0.0.1", "::1"}
         split_host = (urlparse(args.fabric_gateway).hostname not in local
                       or urlparse(args.anchor_server).hostname not in local)
@@ -440,6 +474,7 @@ def main():
                         or result.get("offered_shipments")!=result["trustedWorkload"].get("offeredShipments")
                         or str(result.get("workload_digest","")).removeprefix("0x").lower()!=str(result["trustedWorkload"].get("digest","")).removeprefix("0x").lower()):
                     result["status"]="censored";result["censor_reason"]="actual source/manifest/workload differs from prebuilt trusted configuration"
+                classify_pacing(result, result['trustedWorkload'], int(row['epoch_s']) * EPOCHS_TARGET * 1000)
             if executor.name == "real-e3" and result["status"] == "ok":
                 if result.get("protocolVersion") != 2 or result.get("verificationKind") != "sp1-groth16" or not result.get("workload_digest"):
                     raise RuntimeError("successful real E4 requires policy-v2 proof and workload digest")
@@ -460,6 +495,9 @@ def main():
                 "offered_load_epm": round(LAMBDA_EVENTS_PER_MIN * int(row["np"]), 4),
                 "epochs_target": EPOCHS_TARGET,
                 "executor": executor.name,
+                "topologyEvidence": getattr(args, 'topology', None),
+                "runtimePreflight": args.preflight if args.runtime_preflight else None,
+                "gpuAllocation": getattr(args, 'gpu_allocation', None),
                 **result,
             }
             f.write(json.dumps(record) + "\n")

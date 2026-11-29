@@ -9,7 +9,7 @@ import subprocess
 import tomllib
 from pathlib import Path
 from urllib.parse import urlparse
-from e4_preflight import FABRIC_CONTAINERS, hardware_metadata, verify_topology
+from e4_preflight import hardware_metadata, verify_topology, validate_topology_record
 
 REPO=Path(__file__).resolve().parents[1]
 
@@ -31,11 +31,7 @@ def validate_record(record, *, allow_local=False):
         raise ValueError("local E2 preflight needs CPU prover and explicit GPU/CUDA N/A reason")
     if record.get("computeHost")!=hardware["hostname"]:
         raise ValueError("E2 preflight compute host differs from measured hardware")
-    topology=record.get("topology",{})
-    if set(topology.get("fabricContainers",{}))!=set(FABRIC_CONTAINERS) or topology.get("anvilChainId")!="0x7a69" or not topology.get("anvilClientVersion"):
-        raise ValueError("E2 requires observed 2 org / 2 peer / 3 Raft Fabric and Anvil chain 31337")
-    if any(not item.get("id") or not item.get("image") for item in topology["fabricContainers"].values()):
-        raise ValueError("E2 Fabric image/container provenance is missing")
+    validate_topology_record(record.get('topology', {}), record['sourceRevision'], record['computeHost'])
     if any(not record.get("software",{}).get(key) for key in ("sp1_version","rustc","cargo")):
         raise ValueError("E2 requires SP1 and Rust/Cargo toolchain provenance")
     if any(urlparse(record.get(key,"")).hostname not in {"localhost","127.0.0.1","::1"} for key in ("fabricGateway","anvilRpc","anchorServer")):

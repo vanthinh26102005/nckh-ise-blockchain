@@ -3,7 +3,7 @@
 import argparse, hashlib, json, re, shlex, subprocess
 from pathlib import Path
 
-PHASES = ('gate', 'prepare', 'preflight', 'e1', 'e2-pilot', 'e2', 'e3', 'e4')
+PHASES = ('gate', 'prepare', 'preflight', 'e1', 'e2-pilot', 'e2-paced-pilot', 'e2', 'e3', 'e4')
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -32,8 +32,10 @@ def render(config, phase, output_root, revision):
             raise ValueError(f'invalid Slurm token: {field}')
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', config['qos']):
         raise ValueError('invalid Slurm token: qos')
-    if config['container_runtime'] != 'docker':
-        raise ValueError('current Fabric topology requires Docker; no assumed runtime adapter')
+    if config['container_runtime'] not in ('docker', 'native'):
+        raise ValueError('container_runtime must be docker or native')
+    if config['container_runtime'] == 'native' and (phase == 'e1' or config.get('commands', {}).get(phase) is not None):
+        raise ValueError('native topology requires a built-in SP1 phase; E1 Path B does not use it')
     if config.get('concurrency', 1) != 1:
         raise ValueError('fixed topology ports/names require one job at a time per compute host')
     budget = time_seconds(config['time'])
@@ -58,7 +60,7 @@ def render(config, phase, output_root, revision):
     if root.is_relative_to(REPO): raise ValueError('runtime/output root must be outside Git')
     if not re.fullmatch(r'[0-9a-f]{40}', revision): raise ValueError('full source revision required')
     gate = config.get('gate')
-    if phase in ('prepare','preflight','e2-pilot','e2','e3','e4') and (not gate or not Path(gate).is_file()):
+    if phase in ('prepare','preflight','e2-pilot','e2-paced-pilot','e2','e3','e4') and (not gate or not Path(gate).is_file()):
         raise ValueError('passed gate path is required before preparing formal E3/E4')
     if gate and phase != 'gate':
         data=json.loads(Path(gate).read_text())
@@ -94,7 +96,7 @@ def render(config, phase, output_root, revision):
               'export EUDR_RUN_ROOT="$RUN_ROOT" EUDR_OUTPUT="$RUN_ROOT/output"',
               'cd "$RUN_ROOT/workspace"',
               'trap \'printf "%s\\n" "Collect and review outputs before cleanup: $RUN_ROOT"\' EXIT']
-    if phase != 'e1':
+    if phase != 'e1' and config['container_runtime'] == 'docker':
         header += ['command -v docker >/dev/null', 'docker info >/dev/null',
                    'test -z "$(docker ps -aq --filter name=^e2-)" || { echo "existing Fabric topology must be reviewed/collected first" >&2; exit 2; }']
         if builtin:

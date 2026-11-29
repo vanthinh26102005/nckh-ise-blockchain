@@ -1,0 +1,8 @@
+diff --git a/sp1-gpu/crates/sys/CMakeLists.txt b/sp1-gpu/crates/sys/CMakeLists.txt
+index 5d8e72ec8..42ea2d8a7 100644
+--- a/sp1-gpu/crates/sys/CMakeLists.txt
++++ b/sp1-gpu/crates/sys/CMakeLists.txt
+@@ -138,2 +138,2 @@ set_target_properties(sys-cuda PROPERTIES
+-if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
++if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
+     # nothing needed

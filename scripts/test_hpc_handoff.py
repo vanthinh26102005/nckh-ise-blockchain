@@ -1,5 +1,6 @@
 """Offline checks: no Slurm submission, Docker stack or proof generation."""
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -10,13 +11,90 @@ import hpc_jobs
 
 
 class Handoff(unittest.TestCase):
+    def test_failed_runner_creates_real_partial_analysis(self):
+        from hpc_run import run_measurements, step
+        from test_e2_real_analyze import local_fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rows, _, manifest = local_fixture()
+            raw, policy = out / 'e2-raw.jsonl', out / 'e2-policy.json'
+            raw.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            policy.write_bytes(manifest)
+            runner = out / 'e2_real_benchmark'
+            runner.write_text('#!/bin/sh\nexit 1\n')
+            runner.chmod(0o700)
+            commands = [step([runner, '--out', raw]), step([
+                'python3', 'scripts/e2_real_analyze.py', '--raw', raw, '--policy-manifest', policy,
+                '--out', out / 'e2-analysis.json', '--expected-seeds', 1,
+            ])]
+            with self.assertRaises(subprocess.CalledProcessError):
+                run_measurements(commands, dict(os.environ), 'e2-paced-pilot')
+            result = json.loads((out / 'e2-analysis-partial.json').read_text())
+            self.assertFalse(result['formalComplete'])
+            self.assertEqual(result['evidenceClass'], 'local-smoke')
+            self.assertFalse((out / 'e2-analysis.json').exists())
+            (out / 'e2-analysis-partial.json').unlink()
+            raw.write_text('{truncated')
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                run_measurements(commands, dict(os.environ), 'e2-paced-pilot')
+            self.assertEqual(caught.exception.returncode, 1)
+            self.assertFalse((out / 'e2-analysis-partial.json').exists())
+
+    def test_failed_e2_runner_preserves_failure_and_analyzes_existing_raw(self):
+        from hpc_run import plan, run_measurements
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            c = self.config()
+            c['pacing_max_lag_ms'] = 125
+            commands = plan(c, 'e2-paced-pilot', out, 'a' * 40)['measure']
+            raw = out / 'e2-raw.jsonl'
+            raw.write_text('{}\n')
+            failure = subprocess.CalledProcessError(1, 'runner')
+            def execute(command, env):
+                if command['argv'][0].endswith('/e2_real_benchmark'):
+                    raise failure
+            with patch('hpc_run.run_step', side_effect=execute) as execute_step:
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    run_measurements(commands, {}, 'e2-paced-pilot')
+            self.assertIs(caught.exception, failure)
+            analysis = execute_step.call_args_list[-1].args[0]['argv']
+            self.assertIn('--allow-partial', analysis)
+            self.assertEqual(analysis[analysis.index('--out') + 1], str(out / 'e2-analysis-partial.json'))
+            def fail_both(command, env):
+                if command['argv'][0].endswith('/e2_real_benchmark'):
+                    raise failure
+                if command['argv'][:2] == ['python3', 'scripts/e2_real_analyze.py']:
+                    raise subprocess.CalledProcessError(2, 'analyzer')
+            with patch('hpc_run.run_step', side_effect=fail_both):
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    run_measurements(commands, {}, 'e2-paced-pilot')
+            self.assertIs(caught.exception, failure)
+            raw.unlink()
+            with patch('hpc_run.run_step', side_effect=execute) as execute_step:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run_measurements(commands, {}, 'e2-paced-pilot')
+            self.assertFalse(any(call.args[0]['argv'][:2] == ['python3', 'scripts/e2_real_analyze.py']
+                                 for call in execute_step.call_args_list))
+
     def config(self):
         return dict(partition="verified", account=None, qos="mig2-35", gres="gpu:1",
                     time="01:00:00", container_runtime="docker", compute_host="gpu-node",
                     cpus=4, memory_gib=64, prover="cuda", concurrency=1,
                     anvil_image="ghcr.io/foundry-rs/foundry:stable", epoch_base=700001,
                     e1_mode="base", credential_depth=16, e3_seed=0, e3_mode="fabric-only",
-                    e4_phase="screening", e4_plan_index=0, wall_time_s=7200)
+                    e4_phase="screening", e4_plan_index=0, wall_time_s=7200, pacing_max_lag_ms=125)
+
+    def test_full_catalog_binds_pacing_limit_to_each_workload(self):
+        from hpc_run import plan
+        c = self.config()
+        c.pop('pacing_max_lag_ms')
+        with self.assertRaisesRegex(ValueError, 'pacing'):
+            plan(c, 'prepare', Path('/external/output'), 'a' * 40)
+        c['pacing_max_lag_ms'] = 125
+        result = plan(c, 'prepare', Path('/external/output'), 'a' * 40)
+        workloads = [step['argv'] for step in result['prepare'] if '--prepare-policy-manifest' in step['argv']]
+        self.assertEqual(len(workloads), 380)
+        self.assertTrue(all(argv[argv.index('--pacing-max-lag-ms') + 1] == '125' for argv in workloads))
 
     def test_generate_builtin_gate_without_already_having_its_own_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -40,7 +118,8 @@ class Handoff(unittest.TestCase):
         from hpc_run import plan
         c = self.config()
         c.update(gate="/external/gate.json", policy_manifest="/external/catalog.json",
-                 preflight="/external/preflight.json", pilot_report="/external/pilot.json")
+                 preflight="/external/preflight.json", pilot_report="/external/pilot.json",
+                 pacing_max_lag_ms=1000)
         for phase in ("gate", "preflight", "e2-pilot", "e2", "e3", "e4"):
             with self.subTest(phase=phase):
                 value = plan(c, phase, Path("/external/output"), "a" * 40)
@@ -71,7 +150,8 @@ class Handoff(unittest.TestCase):
         from hpc_run import plan
         c = self.config()
         c.update(gate="/external/gate.json", policy_manifest="/external/catalog.json",
-                 preflight="/external/preflight.json", pilot_report="/external/pilot.json")
+                 preflight="/external/preflight.json", pilot_report="/external/pilot.json",
+                 pacing_max_lag_ms=1000)
         for phase in ("e2-pilot", "e2", "e3", "e4"):
             value = plan(c, phase, Path("/external/output"), "a" * 40)
             # Every proving pipeline exposes its real runner args without executing it.
@@ -109,7 +189,7 @@ class Handoff(unittest.TestCase):
             hpc_jobs.render(self.config(), "e4", "/tmp/handoff", "a" * 40)
 
     def test_cpu_or_unreviewed_pilot_cannot_unlock_formal_cuda_e2(self):
-        from hpc_run import validate_inputs
+        from hpc_run import PILOT_REASONS, validate_inputs
         with tempfile.TemporaryDirectory() as tmp:
             c = self.config()
             gate = Path(tmp) / 'gate.json'
@@ -119,16 +199,53 @@ class Handoff(unittest.TestCase):
                 tamperedAggregateValuesRejected=True)))
             pilot = Path(tmp) / 'pilot.json'
             record = dict(protocolVersion=2, run=dict(sourceRevision='a'*40, computeHost='gpu-node',
-                prover='cpu', mode='accelerated-pilot', seeds=1, durationMin=1, lambdaEventsPerMin=480,
-                sourceDirty=False), aggregate=dict(anchoredLots=1))
+                prover='cpu', mode='poisson-paced', seeds=1, durationMin=1, lambdaEventsPerMin=480,
+                sourceDirty=False, pacingMaxLagMs=1000, producerMode='bounded-concurrent-v1'),
+                formalComplete=False, evidenceClass='nonformal-partial', nonformalReasons=list(PILOT_REASONS),
+                aggregate=dict(anchoredLots=1))
             pilot.write_text(json.dumps(record))
-            c.update(gate=str(gate), pilot_report=str(pilot), pilot_reviewed=True)
+            c.update(gate=str(gate), pilot_report=str(pilot), pilot_reviewed=True, pacing_max_lag_ms=1000)
             with self.assertRaises(ValueError):
                 validate_inputs(c, 'e2', 'a'*40)
             record['run']['prover'] = 'cuda'
             pilot.write_text(json.dumps(record))
             validate_inputs(c, 'e2', 'a'*40)
+            record['run']['mode'] = 'accelerated-pilot'
+            pilot.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, 'paced'):
+                validate_inputs(c, 'e2', 'a'*40)
+            record['run']['mode'] = 'poisson-paced'
+            pilot.write_text(json.dumps(record))
             c['pilot_reviewed'] = False
+            with self.assertRaises(ValueError):
+                validate_inputs(c, 'e2', 'a'*40)
+
+    def test_paced_pilot_must_have_complete_verified_timing(self):
+        from hpc_run import PILOT_REASONS, validate_inputs
+        with tempfile.TemporaryDirectory() as tmp:
+            c = self.config()
+            gate = Path(tmp) / 'gate.json'
+            gate.write_text(json.dumps(dict(protocolVersion=2, gitCommit='a'*40, status='passed',
+                verificationKind='sp1-groth16', anvilReceiptStatus=1, registry='0x'+'11'*20,
+                tamperedChildRejected=True, tamperedAggregateProofRejected=True,
+                tamperedAggregateValuesRejected=True)))
+            pilot = Path(tmp) / 'pilot.json'
+            record = dict(protocolVersion=2, formalComplete=False, evidenceClass='nonformal-partial',
+                nonformalReasons=list(PILOT_REASONS),
+                run=dict(sourceRevision='a'*40, computeHost='gpu-node', prover='cuda', sourceDirty=False,
+                         mode='poisson-paced', seeds=1, durationMin=1, lambdaEventsPerMin=480, pacingMaxLagMs=1000,
+                         producerMode='bounded-concurrent-v1'),
+                aggregate=dict(anchoredLots=1))
+            c.update(gate=str(gate), pilot_report=str(pilot), pilot_reviewed=True, pacing_max_lag_ms=1000)
+            pilot.write_text(json.dumps(record))
+            validate_inputs(c, 'e2', 'a'*40)
+            record['nonformalReasons'].append('seed 1: actual offer pacing trace missing')
+            pilot.write_text(json.dumps(record))
+            with self.assertRaises(ValueError):
+                validate_inputs(c, 'e2', 'a'*40)
+            record['nonformalReasons'].pop()
+            record['run']['pacingMaxLagMs'] = 2000
+            pilot.write_text(json.dumps(record))
             with self.assertRaises(ValueError):
                 validate_inputs(c, 'e2', 'a'*40)
 

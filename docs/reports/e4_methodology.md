@@ -22,21 +22,24 @@ Benchmark chính chỉ hợp lệ khi E3 aggregate proof gate đã pass toàn ch
 Fabric (2 org / 2 peer / 3 Raft orderer) → leaf proofs → SP1 aggregate proof → Anvil receipt thật
 ```
 
-Runner thật yêu cầu E3 gate manifest có receipt thành công và preflight CPU/GPU
-trên cùng topology. Analyzer từ chối mock với `--require-real`.
+Runner thật yêu cầu E3 gate manifest có receipt thành công và runtime preflight
+trên allocation hiện tại hoặc A/B preflight hợp lệ. Analyzer từ chối mock với `--require-real`.
 
 ## 3. Mô hình tải (Poisson)
 
-- Mỗi producer sinh shipment theo Poisson với kỳ vọng **3,84 event/phút**.
-- Tổng tải danh nghĩa của một cell = `3,84 × Np` event/phút.
+- Bộ sinh tạo một luồng sự kiện tổng hợp có tải danh nghĩa `3,84 × Np` event/phút;
+  `Np` biểu thị tải tương đương, không phải số producer độc lập được mô phỏng.
 - Workload mock lấy mẫu Poisson theo seed bằng Python `random.Random`; runner thật
   dùng `e2-bench` ChaCha20 và ghi seed, commit, prover, receipt trong raw/manifest.
 - **Drain:** khi ngừng inject event, phải xử lý cạn queue (drain) rồi mới kết thúc
   cell; latency của phần drain vẫn được tính.
+- Tỷ lệ hoàn thành là sự kiện đã commit chia cho sự kiện đã lên lịch; khi run bị
+  cắt, mẫu số còn gồm cả sự kiện chưa được offer. Kiểm tra trace riêng để xác định
+  workload thực sự được offer đúng lịch.
 
 ## 4. Grid sweep
 
-Trục: `Np` (số producer) × `shipment` (event/lot) × `epoch` (giây) × `seed`.
+Trục: `Np` (tải tương đương producer) × `shipment` (event/lot) × `epoch` (giây) × `seed`.
 Mỗi cell chạy **đúng 4 epoch hoàn chỉnh** (`epochs_target = 4`).
 
 ### 4.1 Screening (rộng, rẻ — dò vùng biên)
@@ -67,8 +70,9 @@ lập plan cho ra cùng danh sách run.
 ## 5. Quy tắc đo & censoring (bắt buộc, không thương lượng)
 
 - Ngừng inject → **drain hết queue** trước khi chốt số.
-- Nếu chạm `wall_time`, cell được đánh dấu **`saturated`**; nếu run bị cắt vì lý do
-  hạ tầng khác (crash, timeout RPC…) đánh dấu **`censored`**.
+- Nếu chương trình đo xác nhận chạm `wall_time`, cell được đánh dấu **`saturated`**;
+  timeout của tiến trình giám sát và các lỗi hạ tầng khác (crash, timeout RPC…)
+  được đánh dấu **`censored`** vì không xác định được nguyên nhân bão hòa.
 - **Không** loại số liệu censored/saturated, **không** thay bằng success. Analyzer
   giữ chúng trong bảng và tô riêng trên heatmap (hatch), đồng thời báo tỉ lệ censored.
 - Cell không đạt đúng 4 epoch hoàn chỉnh → không được coi là `ok`.

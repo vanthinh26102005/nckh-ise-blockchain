@@ -10,7 +10,7 @@ from e4_analyze import aggregate_cells, validate
 REPO = Path(__file__).resolve().parents[1]
 
 
-def merge(plan_rows, shards, phase):
+def merge(plan_rows, shards, phase, *, policy_manifest_bytes=None):
     expected = {row["run_id"]: row for row in plan_rows if row["phase"] == phase}
     if not expected:
         raise ValueError("phase is absent from plan")
@@ -48,7 +48,8 @@ def merge(plan_rows, shards, phase):
                         for key in ("np", "shipment", "epoch_s")}
     template["seeds_per_cell"] = 1 if phase == "screening" else 10
     template["command"] = "scripts/e4_merge.py (complete immutable phase)"
-    errors, _ = validate(ordered, template, aggregate_cells(ordered), True, True, plan_rows)
+    errors, _ = validate(ordered, template, aggregate_cells(ordered), True, True, plan_rows,
+                         policy_manifest_bytes=policy_manifest_bytes)
     if errors:
         raise ValueError("E4 merged phase failed validation: " + "; ".join(errors))
     return ordered, template
@@ -61,13 +62,14 @@ def main():
     parser.add_argument("--shard-root", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--manifest-out", type=Path, required=True)
+    parser.add_argument("--policy-manifest", type=Path, required=True, help="independent trusted workload catalog")
     args = parser.parse_args()
     if args.out.resolve().is_relative_to(REPO) or args.out.exists() or args.manifest_out.exists():
         parser.error("merged raw must be a new file outside Git; manifest must be new")
     with args.plan.open(newline="") as file:
         plan_rows = list(csv.DictReader(file))
     shards = sorted(args.shard_root.rglob("raw.jsonl"))
-    records, manifest = merge(plan_rows, shards, args.phase)
+    records, manifest = merge(plan_rows, shards, args.phase, policy_manifest_bytes=args.policy_manifest.read_bytes())
     manifest["raw_path"] = str(args.out.resolve())
     manifest["plan_path"] = str(args.plan)
     args.out.parent.mkdir(parents=True, exist_ok=True)
