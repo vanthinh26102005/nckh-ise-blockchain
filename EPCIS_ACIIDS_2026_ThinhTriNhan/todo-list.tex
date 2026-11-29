@@ -25,18 +25,30 @@
 
 \title{Implementation and Experiment Backlog\\[2pt]\large ACIIDS 2027 paper: \emph{Privacy-Preserving, Publicly Verifiable EUDR Compliance over EPCIS Event Data with Recursive Zero-Knowledge Proofs}}
 \author{Repository: \url{https://github.com/vanthinh26102005/nckh-ise-blockchain}}
-\date{Created 4 October 2026 \quad$\cdot$\quad Submission deadline 31 October 2026 (EasyChair)}
+\date{Created 4 October 2026 \quad$\cdot$\quad Updated 29 November 2026 (original 31 October deadline passed; venue to be reconfirmed)}
 
 \begin{document}
 \maketitle
 
+\section*{Current status and plan (29 November 2026, supersedes the schedule below)}
+The advisor guide (\texttt{docs/stages/stage-3/guide.md}) is the authority for scope. Everything below that the guide does not require has been moved to future work in \texttt{main.tex} so that it no longer blocks submission.
+\begin{itemize}
+\item \textbf{Done.} \texttt{T-SEC-01/02/03} (B1--B3 implemented and exercised by the post-fix gate); \texttt{T-E3-01} gate job 206584 on source \texttt{9c6a5b2}: two lots, 3-Raft Fabric, aggregate Groth16 in 107.2~s, Anvil receipt status~1, 301,328 gas, 932~bytes calldata, all three tamper checks rejected; \texttt{T-E2-01} host (H200 7g.141gb, 32 cores, 256~GB) filled.
+\item \textbf{Moved to future work (slots removed).} \texttt{T-DM-01}, \texttt{T-SD-01}, \texttt{T-C1-01}, \texttt{T-SEP-01}.
+\item \textbf{Not required.} The A/B CPU-versus-CUDA preflight is not an input of the E4 runner and is not run.
+\item \textbf{Running, in order, on \texttt{h200node02}.} Prepare 206930 (workload catalog) $\rightarrow$ E2 paced pilot 207105 $\rightarrow$ E2 formal (\texttt{T-E2-02}, 30 seeds $\times$ 60 min) $\rightarrow$ E3 (\texttt{T-E3-02}, 30 seeds $\times$ 4 systems, batched up to 72~h per job) $\rightarrow$ E4 screening and confirmation (\texttt{T-E4-01/02}, batched).
+\item \textbf{After data.} \texttt{T-ABS-01}, \texttt{T-DOC-01}, then set \texttt{\textbackslash finaltrue} and confirm the target venue and deadline with the advisor.
+\end{itemize}
+
 \section*{How to use this list}
+\textbf{Historical planning snapshot.} Hardware labels, dates, commands and wall-clock estimates below predate the current HPC campaign and must not be treated as its execution plan or a completion forecast. Consult \texttt{docs/reports/hpc\_campaign\_status\_2026-11-01.md} and the current runbooks for the actual revision, prerequisites and job state. The current procedure locks the host topology and does not use arrays or concurrent E3/E4 cells on the same host. SP1 aggregate timing combines recursion and Groth16 wrapping; a separate wrapping time is not currently measured.
+
 Every red slot \texttt{[ID: ...]} in \texttt{aciids2027/main.tex} is produced by the \texttt{\textbackslash pending\{ID\}\{...\}} macro. Each ID below states which slot it fills, the exact command, the acceptance criterion and the output path. A slot may be filled only with numbers that come from committed metadata and raw output stored outside Git, as required by the repository's rules (\texttt{results/README.md}). Every new number must also be added to \texttt{aciids2027/evidence\_ledger.md}. Before submission, set \texttt{\textbackslash finaltrue} in \texttt{main.tex}; compilation then fails while any slot remains.
 
 Commands assume the repository root as the working directory. Raw output goes under \texttt{/datastore/uitchain/...} (or any path outside Git).
 
 \paragraph{Critical path.}
-\texttt{T-SEC-01} $\rightarrow$ \texttt{T-E2-01} $\rightarrow$ \texttt{T-E3-01} (gate) $\rightarrow$ \texttt{T-E1-03} / \texttt{T-E2-02} / \texttt{T-E3-02} $\rightarrow$ \texttt{T-E4-01} $\rightarrow$ \texttt{T-E4-02} $\rightarrow$ \texttt{T-ABS-01}.
+\texttt{T-SEC-01} $\rightarrow$ \texttt{T-E2-01} $\rightarrow$ \texttt{T-E3-01} (gate) $\rightarrow$ \texttt{T-E2-02} / \texttt{T-E3-02} $\rightarrow$ \texttt{T-E4-01} $\rightarrow$ \texttt{T-E4-02} $\rightarrow$ \texttt{T-ABS-01}.
 Security fixes come first, because they change the leaf and epoch ABI and therefore invalidate every proof measured earlier.
 
 \section{Security fixes required by the paper's analysis (Section 5)}
@@ -146,9 +158,8 @@ Security fixes come first, because they change the leaf and epoch ABI and theref
 \item Report prove time, verify time, proof size (postcard bytes) and peak RSS.
 }
 
-\task{T-E1-03}{SP1 leaf cost, CPU vs.\ GPU A/B}{Table~4 row ``SP1 leaf''}{A100}{1 day}{
-\item Reuse the CPU/GPU A/B from \texttt{make e4-preflight}: leaf proofs at $n=8$ and $n=64$, plus the two-lot aggregate.
-\item Report compressed-proof time, Groth16-wrap time, proof sizes and the GPU speed-up. Use $\ge5$ repetitions per configuration.
+\task{T-E1-03}{SP1 CPU/GPU comparison omitted from RQ1}{No table slot}{not applicable}{not required}{
+\item Retain the measured Path B results and report any Path A proving costs from validated pipeline experiments separately. The current E4 runner still requires an A/B preflight; replace that requirement only after reviewing and testing an equivalent runtime/provenance gate.
 }
 
 \task{T-E2-02}{Full RQ2 latency benchmark}{Sec.~6.5 slot}{A100}{about 30--40 h (30 seeds $\times$ 60 min, plus proving backlog)}{
@@ -161,7 +172,7 @@ Security fixes come first, because they change the leaf and epoch ABI and theref
 \item Report median, IQR, P95 and P99, plus queue saturation. If the prover cannot keep up at 480 events/min, report saturation honestly. Then add the highest sustainable $\lambda$ as an extra row; do not shorten the run.
 }
 
-\task{T-E3-02}{RQ3: 4 modes $\times$ 30 seeds}{Table~5 (all cells)}{A100}{about 120 runs $\times$ $\le$2 h; use a Slurm array, one topology per job}{
+\task{T-E3-02}{RQ3: 4 modes $\times$ 30 seeds}{Table~5 (all cells)}{HPC}{120 runs; duration depends on pilot and allocation}{
 \item Run each mode and seed, with mode order rotated per seed:
 \cmd{make e3-run E3\_MODE=<fabric-only|hash-on-chain|vecro-adapted|proposed> E3\_SEED=<0..29> E3\_RAW\_ROOT=/datastore/uitchain/e3/raw}
 \item Analyse:
@@ -227,9 +238,9 @@ Dates & Tasks & Owner (suggested) \\
 \midrule
 5--9 Oct & T-SEC-01, T-SEC-03, T-SEC-02 (ABI freeze on 9 Oct); T-E2-01 & Van-Thinh Ngo \\
 8--10 Oct & T-E1-01, T-E1-02 (Path B, independent of the ABI) & Duy-Nhan Tran \\
-10--12 Oct & T-E3-01 gate; T-E1-03 A/B preflight & Huu-Tri Phan \\
+10--12 Oct & T-E3-01 gate; original T-E1-03 scope (now omitted) & Huu-Tri Phan \\
 12--16 Oct & T-E2-02 (30 seeds); T-DM-01; T-SD-01 & Ngo / Tran \\
-13--23 Oct & T-E3-02 (120 runs, Slurm array); T-COST-01 & Huu-Tri Phan \\
+13--23 Oct & T-E3-02 (120 runs); T-COST-01 & Huu-Tri Phan \\
 20--28 Oct & T-E4-01, then T-E4-02 and Fig.~2 & Duy-Nhan Tran \\
 28--29 Oct & Fill all slots, T-ABS-01, T-DOC-01; internal review & Tuan-Dung Tran \\
 30 Oct & T-FIN-01, submit to EasyChair & Tuan-Dung Tran \\
