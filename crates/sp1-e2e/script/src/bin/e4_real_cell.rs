@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sp1_e2e::{
     benchmark_registry, benchmark_owner, benchmark_batch_nonce, benchmark_events_for_lot, benchmark_nullifier_key,
-    http::{FabricGateway, HttpEndpoint},
+    http::{FabricGateway, HttpEndpoint, PostPermits},
     policy_input_from_events, prove_policy_compressed_with, prove_with,
     setup_epoch_prover, setup_policy_prover, EventWitness,
 };
@@ -92,6 +92,8 @@ enum Message {
 }
 
 const FABRIC_WORKERS: usize = 32;
+/// Global cap on concurrent commit-waiting Fabric posts (480 events/min needs about 16).
+const MAX_IN_FLIGHT_POSTS: usize = 64;
 
 #[derive(Default)]
 struct ShipmentAcknowledgements {
@@ -756,6 +758,7 @@ fn produce(
 
     let (result_sender, result_receiver) = mpsc::channel::<(usize, Result<LeafTask>)>();
     let released = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(PostPermits::new(MAX_IN_FLIGHT_POSTS));
     let handles = assignments
         .into_iter()
         .map(|assigned| {
@@ -764,10 +767,15 @@ fn produce(
             let stop = stop.clone();
             let released = released.clone();
             let trace = trace.clone();
+            let in_flight = in_flight.clone();
             thread::spawn(move || {
                 for (index, mut leaf) in assigned {
                     if !wait_for_window(index,&released,&stop,deadline) {return;}
-                    let result: Result<()> = (|| {
+                    // Open-loop arrivals: each event is offered at its due time and its commit-waiting
+                    // post plus readback run concurrently, so commit latency does not delay later offers.
+                    let leaf_failed = AtomicBool::new(false);
+                    let result: Result<()> = thread::scope(|scope| {
+                        let mut posts = Vec::with_capacity(leaf.events.len());
                         for (event_index, (event, due_ms)) in leaf.events.iter().zip(&leaf.due_ms).enumerate() {
                             if !accelerated {
                                 let due = started + Duration::from_millis(*due_ms);
@@ -776,20 +784,37 @@ fn produce(
                                         || deadline.is_some_and(|end| Instant::now() >= end)
                                     {
                                         stop.store(true,Ordering::Relaxed);
-                                        return Ok(());
+                                        break;
                                     }
+                                    if leaf_failed.load(Ordering::Acquire) { break; }
                                     match due.checked_duration_since(Instant::now()) {
                                         Some(wait) => thread::sleep(wait.min(Duration::from_millis(100))),
                                         None => break,
                                     }
                                 }
                             }
+                            if stop.load(Ordering::Relaxed) || leaf_failed.load(Ordering::Acquire) { break; }
+                            // The slot is taken before the offer is timestamped, so any wait for the
+                            // in-flight cap is recorded as offer lag.
+                            if !in_flight.acquire(&stop) { break; }
                             trace.record_now(index as u64, event_index as u64, *due_ms, started);
-                            gateway.post_event(&event.event_bytes)?;
-                            gateway.assert_event_was_committed(&event.event_bytes)?;
+                            let (gateway, in_flight, leaf_failed) = (&gateway, &in_flight, &leaf_failed);
+                            let bytes = event.event_bytes;
+                            posts.push(scope.spawn(move || {
+                                let result = gateway.post_event(&bytes)
+                                    .and_then(|()| gateway.assert_event_was_committed(&bytes));
+                                in_flight.release();
+                                if result.is_err() { leaf_failed.store(true, Ordering::Release); }
+                                result
+                            }));
                         }
-                        Ok(())
-                    })();
+                        let mut first_error = None;
+                        for post in posts {
+                            let outcome = post.join().unwrap_or_else(|_| Err(anyhow!("Fabric post panicked")));
+                            if let Err(error) = outcome { first_error.get_or_insert(error); }
+                        }
+                        first_error.map_or(Ok(()), Err)
+                    });
                     if let Err(error) = result {
                         stop.store(true, Ordering::Relaxed);
                         let _ = result_sender.send((index, Err(error)));

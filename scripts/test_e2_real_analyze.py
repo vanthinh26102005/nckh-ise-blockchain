@@ -230,7 +230,7 @@ class E2AccountingTests(unittest.TestCase):
 
     def test_concurrent_trace_accepts_nonmonotonic_actual_times_only_with_bound_mode(self):
         rows, manifest, _ = complete_pacing_fixture()
-        rows[0]["producerMode"] = manifest["producerMode"] = "bounded-concurrent-v1"
+        rows[0]["producerMode"] = manifest["producerMode"] = "event-concurrent-v2"
         terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
         trace = [item.copy() for item in terminal["offeredTimingMs"]]
         trace[63][2] = trace[64][2] + 1
@@ -253,7 +253,7 @@ class E2AccountingTests(unittest.TestCase):
 
     def concurrent_formal_fixture(self):
         rows, manifest, _ = complete_pacing_fixture()
-        rows[0]["producerMode"] = manifest["producerMode"] = "bounded-concurrent-v1"
+        rows[0]["producerMode"] = manifest["producerMode"] = "event-concurrent-v2"
         raw = json.dumps(manifest).encode()
         rows[0]["registry_manifest_sha256"] = hashlib.sha256(raw).hexdigest()
         return rows, manifest, raw

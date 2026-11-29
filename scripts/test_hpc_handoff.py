@@ -200,7 +200,7 @@ class Handoff(unittest.TestCase):
             pilot = Path(tmp) / 'pilot.json'
             record = dict(protocolVersion=2, run=dict(sourceRevision='a'*40, computeHost='gpu-node',
                 prover='cpu', mode='poisson-paced', seeds=1, durationMin=1, lambdaEventsPerMin=480,
-                sourceDirty=False, pacingMaxLagMs=1000, producerMode='bounded-concurrent-v1'),
+                sourceDirty=False, pacingMaxLagMs=1000, producerMode='event-concurrent-v2'),
                 formalComplete=False, evidenceClass='nonformal-partial', nonformalReasons=list(PILOT_REASONS),
                 aggregate=dict(anchoredLots=1))
             pilot.write_text(json.dumps(record))
@@ -234,7 +234,7 @@ class Handoff(unittest.TestCase):
                 nonformalReasons=list(PILOT_REASONS),
                 run=dict(sourceRevision='a'*40, computeHost='gpu-node', prover='cuda', sourceDirty=False,
                          mode='poisson-paced', seeds=1, durationMin=1, lambdaEventsPerMin=480, pacingMaxLagMs=1000,
-                         producerMode='bounded-concurrent-v1'),
+                         producerMode='event-concurrent-v2'),
                 aggregate=dict(anchoredLots=1))
             c.update(gate=str(gate), pilot_report=str(pilot), pilot_reviewed=True, pacing_max_lag_ms=1000)
             pilot.write_text(json.dumps(record))

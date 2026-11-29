@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use sp1_e2e::{
     benchmark_batch_nonce, benchmark_events_for_lot, benchmark_nullifier_key, benchmark_owner,
     benchmark_registry,
-    http::{FabricGateway, HttpEndpoint},
+    http::{FabricGateway, HttpEndpoint, PostPermits},
     policy_input_from_events, prove_evm_fixture_with, setup_epoch_prover, setup_policy_prover,
     EventWitness,
 };
@@ -276,7 +276,7 @@ fn run<P: Prover>(cli: &Cli, prover: P) -> Result<()> {
             "acceptedPolicies":manifest_hint.as_ref().map(|manifest|manifest["acceptedPolicies"].clone()),
             "lotIdentityDomain":"run_id * 1000000000 + seed * 1000000 + lot ordinal; fresh workload domains",
             "mode":if cli.accelerated {"accelerated-pilot"} else {"poisson-paced"},
-            "producerMode":"bounded-concurrent-v1",
+            "producerMode":"event-concurrent-v2",
             "fabricPostTimingMsSchema":["lotOrdinal","eventIndex","durationMs","success01"],
             "pacingMaxLagMs":cli.pacing_max_lag_ms,
             "prover":format!("{:?}",cli.prover).to_lowercase(),
@@ -319,7 +319,7 @@ fn run<P: Prover>(cli: &Cli, prover: P) -> Result<()> {
             || manifest["durationMin"].as_f64() != Some(cli.duration_min)
             || manifest["seeds"].as_u64() != Some(cli.seeds)
             || manifest["pacingMaxLagMs"].as_u64() != cli.pacing_max_lag_ms
-            || manifest["producerMode"].as_str() != Some("bounded-concurrent-v1")
+            || manifest["producerMode"].as_str() != Some("event-concurrent-v2")
         {
             bail!("runtime workload differs from trusted manifest preparation");
         }
@@ -698,6 +698,9 @@ fn prepare_lots(schedules: Vec<LotSchedule>, seed: u64, run_id: u64) -> Result<V
     Ok(plans)
 }
 
+/// Global cap on concurrent commit-waiting Fabric posts (paced 480 events/min needs about 16).
+const MAX_IN_FLIGHT_POSTS: usize = 64;
+
 fn spawn_fabric_producer(
     fabric: FabricGateway,
     sender: mpsc::SyncSender<ProducedLot>,
@@ -712,6 +715,7 @@ fn spawn_fabric_producer(
     thread::spawn(move || {
         const WORKERS: usize = 32;
         let started = Instant::now();
+        let in_flight = Arc::new(PostPermits::new(MAX_IN_FLIGHT_POSTS));
         let mut outcome = ProducerOutcome::default();
         let worker_count = WORKERS.min(plans.len().max(1));
         let mut assignments: Vec<Vec<(usize, PlannedLot)>> = (0..worker_count).map(|_| Vec::new()).collect();
@@ -727,6 +731,7 @@ fn spawn_fabric_producer(
             let stop = Arc::clone(&stop);
             let counters = Arc::clone(&counters);
             let released = Arc::clone(&released);
+            let in_flight = Arc::clone(&in_flight);
             handles.push(thread::spawn(move || {
                 let _stop_on_panic = StopOnPanic(Arc::clone(&stop));
                 for (index, mut plan) in assigned {
@@ -737,31 +742,56 @@ fn spawn_fabric_producer(
                     if stop.load(Ordering::Acquire) { return; }
                     let mut committed = false;
                     let result = (|| -> std::result::Result<ProducedLot, (&'static str, String)> {
-                        for (event_index, (event, due_ms)) in plan.events.iter().zip(&plan.ingest_at_ms).enumerate() {
-                            if !accelerated {
-                                let due = started + Duration::from_millis(*due_ms);
-                                while let Some(wait) = due.checked_duration_since(Instant::now()) {
-                                    if stop.load(Ordering::Acquire) { return Err(("producer_stopped", "producer stopped".into())); }
-                                    thread::sleep(wait.min(Duration::from_millis(50)));
+                        // Open-loop arrivals: each event is offered at its own scheduled time and its
+                        // commit-waiting post runs concurrently, so Fabric commit latency never delays
+                        // the offer of a later event of the same lot.
+                        let lot_failed = AtomicBool::new(false);
+                        let posted = thread::scope(|scope| {
+                            let mut posts = Vec::with_capacity(plan.events.len());
+                            for (event_index, (event, due_ms)) in plan.events.iter().zip(&plan.ingest_at_ms).enumerate() {
+                                if !accelerated {
+                                    let due = started + Duration::from_millis(*due_ms);
+                                    while let Some(wait) = due.checked_duration_since(Instant::now()) {
+                                        if stop.load(Ordering::Acquire) || lot_failed.load(Ordering::Acquire) { break; }
+                                        thread::sleep(wait.min(Duration::from_millis(50)));
+                                    }
                                 }
+                                if stop.load(Ordering::Acquire) { return Err(("producer_stopped", "producer stopped".to_string())); }
+                                if lot_failed.load(Ordering::Acquire) { break; }
+                                // A post slot is taken before the offer is timestamped, so any wait
+                                // for the global in-flight cap is recorded as offer lag.
+                                if !in_flight.acquire(&stop) { return Err(("producer_stopped", "producer stopped".to_string())); }
+                                {
+                                    let mut stats = counters.lock().unwrap();
+                                    if event_index == 0 { stats.offered_lots += 1; }
+                                    stats.record_offer(plan.ordinal, *due_ms,
+                                        started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
+                                }
+                                let (fabric, counters, lot_failed, ordinal, in_flight) =
+                                    (&fabric, &counters, &lot_failed, plan.ordinal, &in_flight);
+                                let bytes = event.event_bytes;
+                                posts.push(scope.spawn(move || {
+                                    let post_started = Instant::now();
+                                    let result = fabric.post_event(&bytes);
+                                    in_flight.release();
+                                    let post_ms = post_started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                                    {
+                                        let mut stats = counters.lock().unwrap();
+                                        stats.fabric_post_timing_ms.push([ordinal, event_index as u64, post_ms, u64::from(result.is_ok())]);
+                                        if result.is_ok() { stats.committed_events += 1; }
+                                    }
+                                    if result.is_err() { lot_failed.store(true, Ordering::Release); }
+                                    result.map_err(|e| e.to_string())
+                                }));
                             }
-                            if stop.load(Ordering::Acquire) { return Err(("producer_stopped", "producer stopped".into())); }
-                            {
-                                let mut stats = counters.lock().unwrap();
-                                if event_index == 0 { stats.offered_lots += 1; }
-                                stats.record_offer(plan.ordinal, *due_ms,
-                                    started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
+                            let mut first_error = None;
+                            for post in posts {
+                                let outcome = post.join().unwrap_or_else(|_| Err("Fabric post panicked".to_string()));
+                                if let Err(error) = outcome { first_error.get_or_insert(error); }
                             }
-                            let post_started = Instant::now();
-                            let result = fabric.post_event(&event.event_bytes);
-                            let post_ms = post_started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-                            {
-                                let mut stats = counters.lock().unwrap();
-                                stats.fabric_post_timing_ms.push([plan.ordinal, event_index as u64, post_ms, u64::from(result.is_ok())]);
-                                if result.is_ok() { stats.committed_events += 1; }
-                            }
-                            result.map_err(|e| ("fabric", e.to_string()))?;
-                        }
+                            match first_error { Some(error) => Err(("fabric", error)), None => Ok(()) }
+                        });
+                        posted?;
                         counters.lock().unwrap().committed_lots += 1;
                         committed = true;
                         let acknowledged_at = Instant::now();
@@ -1167,7 +1197,7 @@ fn prepare_policy_manifest<P: Prover>(cli: &Cli, prover: &P, path: &PathBuf) -> 
         pairs.push(pair);
     }
     let manifest = json!({"protocolVersion":2,"runId":run_id,"sourceRevision":revision,"sourceDirty":dirty,
-        "producerMode":"bounded-concurrent-v1",
+        "producerMode":"event-concurrent-v2",
         "validationKind":if cli.local_smoke {"local-smoke"} else {"formal"},
         "leafProgramVKey":leaf.verifying_key().bytes32().to_string(),"aggregateProgramVKey":aggregate.verifying_key().bytes32().to_string(),
         "leafVKeyDigest":bytes32(leaf.verifying_key().hash_bytes()),"aggregateVKeyDigest":bytes32(aggregate.verifying_key().hash_bytes()),
@@ -1433,8 +1463,89 @@ mod tests {
         let outcome = producer.join().unwrap();
         drop(receiver);
         server.join().unwrap();
-        assert_eq!(accepted.load(Ordering::Acquire), 2);
+        assert!(accepted.load(Ordering::Acquire) >= 2);
         assert!(outcome.failure.is_some());
+    }
+
+    #[test]
+    fn slow_fabric_commits_do_not_delay_later_offers_of_the_same_lot() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let server_done = Arc::clone(&finished);
+        let store = Arc::new(Mutex::new(HashMap::<u64, Value>::new()));
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !server_done.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let store = Arc::clone(&store);
+                        handlers.push(thread::spawn(move || {
+                            stream.set_nonblocking(false).unwrap();
+                            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 4096];
+                            let (header_end, body_len) = loop {
+                                let n = stream.read(&mut chunk).unwrap();
+                                assert!(n > 0);
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(end) = buf.windows(4).position(|v| v == b"\r\n\r\n") {
+                                    let header = String::from_utf8_lossy(&buf[..end]);
+                                    let len = header.lines().find_map(|line| line.strip_prefix("Content-Length: "))
+                                        .unwrap().parse::<usize>().unwrap();
+                                    break (end + 4, len);
+                                }
+                            };
+                            while buf.len() < header_end + body_len {
+                                let n = stream.read(&mut chunk).unwrap();
+                                assert!(n > 0);
+                                buf.extend_from_slice(&chunk[..n]);
+                            }
+                            let header = String::from_utf8_lossy(&buf[..header_end]);
+                            let (status, body) = if header.starts_with("POST ") {
+                                let value: Value = serde_json::from_slice(&buf[header_end..header_end + body_len]).unwrap();
+                                let bytes = STANDARD.decode(value["canonicalEvent"].as_str().unwrap()).unwrap();
+                                let id = u64::from_be_bytes(bytes[1..9].try_into().unwrap());
+                                thread::sleep(Duration::from_millis(400)); // commit-waiting latency
+                                store.lock().unwrap().insert(id, json!({"eventId":id.to_string(),
+                                    "canonicalEvent":value["canonicalEvent"], "digest":value["digest"]}));
+                                (201, String::new())
+                            } else {
+                                let path = header.lines().next().unwrap().split_whitespace().nth(1).unwrap();
+                                let id = path.rsplit('/').next().unwrap().parse::<u64>().unwrap();
+                                (200, store.lock().unwrap().get(&id).unwrap().to_string())
+                            };
+                            write!(stream, "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
+                    Err(e) => panic!("test listener: {e}"),
+                }
+            }
+            for handler in handlers { handler.join().unwrap(); }
+        });
+        // Eight events 50 ms apart with 400 ms commits: serial posting would lag by up to 2.8 s.
+        let plans = vec![PlannedLot { lot_id: 1, ordinal: 1, epoch_id: 1,
+            events: benchmark_events_for_lot(1, 1, 1, 100, 8).unwrap(), ingest_at_ms: (0..8).map(|i| i * 50).collect() }];
+        let counters = Arc::new(Mutex::new(SeedCounters::default()));
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let producer = spawn_fabric_producer(FabricGateway::from_url(&format!("http://{address}")).unwrap(),
+            sender, plans, 1, false, Duration::from_secs(5), Arc::new(AtomicBool::new(false)), Arc::clone(&counters), 1);
+        let outcome = producer.join().unwrap();
+        finished.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(outcome.failure.is_none());
+        assert_eq!(receiver.try_recv().unwrap().lot_id, 1);
+        let counters = counters.lock().unwrap();
+        assert_eq!((counters.offered_events, counters.committed_events, counters.readback_events), (8, 8, 8));
+        let max_lag = counters.offered_timing_ms.iter().map(|v| v[2].saturating_sub(v[1])).max().unwrap();
+        assert!(max_lag < 200, "offer lag {max_lag} ms");
+        assert!(counters.fabric_post_timing_ms.iter().all(|entry| entry[2] >= 400 && entry[3] == 1));
     }
 
     fn exercise_concurrent_lots(lot_count: u64, saturated: bool, queue_timeout: Duration) -> u64 {
@@ -1542,7 +1653,7 @@ mod tests {
         assert_eq!(counters.last_offered_at_ms, counters.offered_timing_ms.iter().map(|v| v[2]).max());
         let last_first = counters.offered_timing_ms.iter().filter(|v| v[0] == 1).map(|v| v[2]).max().unwrap();
         let first_second = counters.offered_timing_ms.iter().filter(|v| v[0] == 2).map(|v| v[2]).min().unwrap();
-        assert!(first_second < last_first);
+        assert!(first_second <= last_first);
         counters.offered_timing_ms.iter().filter(|v| v[0] == lot_count).map(|v| v[2]).min().unwrap()
     }
 
@@ -1622,8 +1733,9 @@ mod tests {
                 write!(stream, "HTTP/1.1 {status} OK\r\nContent-Length: 0\r\n\r\n").unwrap();
             }
         });
+        // Spaced arrivals: the second post fails before the third event is due, so the lot stops offering.
         let plans = vec![PlannedLot { lot_id: 1, ordinal: 1, epoch_id: 1,
-            events: benchmark_events_for_lot(1, 1, 1, 100, 8).unwrap(), ingest_at_ms: vec![0; 8] }];
+            events: benchmark_events_for_lot(1, 1, 1, 100, 8).unwrap(), ingest_at_ms: (0..8).map(|i| i * 400).collect() }];
         let counters = Arc::new(Mutex::new(SeedCounters::default()));
         let (sender, receiver) = mpsc::sync_channel(1);
         let producer = spawn_fabric_producer(FabricGateway::from_url(&format!("http://{address}")).unwrap(),

@@ -23,7 +23,7 @@ def validate_producer_pilot(pilot, run):
     prior = pilot.get("run")
     if not isinstance(prior, dict):
         raise ValueError("producer validation pilot report has no run header")
-    expected = {"producerMode": "bounded-concurrent-v1", "mode": "poisson-paced", "prover": "cuda",
+    expected = {"producerMode": "event-concurrent-v2", "mode": "poisson-paced", "prover": "cuda",
                 "validationKind": "formal", "sourceDirty": False, "lambdaEventsPerMin": 480,
                 "durationMin": 1, "seeds": 1}
     if any(prior.get(key) != value for key, value in expected.items()):
@@ -129,14 +129,14 @@ def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None
     if run.get("mode") != "poisson-paced":
         reasons.append("accelerated/pilot pacing")
     producer_mode = run.get("producerMode")
-    if producer_mode not in (None, "bounded-concurrent-v1"):
+    if producer_mode not in (None, "event-concurrent-v2"):
         raise ValueError("unknown producer mode")
     producer_validated = None
     if producer_validation is not None:
-        if local_smoke or producer_mode != "bounded-concurrent-v1":
+        if local_smoke or producer_mode != "event-concurrent-v2":
             raise ValueError("producer validation applies only to formal concurrent-producer runs")
         producer_validated = validate_producer_pilot(producer_validation, run)
-    elif producer_mode == "bounded-concurrent-v1":
+    elif producer_mode == "event-concurrent-v2":
         reasons.append(CONCURRENT_REASON)
     pacing_limit = run.get("pacingMaxLagMs")
     if not local_smoke and run.get("mode") == "poisson-paced":
