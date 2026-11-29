@@ -296,6 +296,34 @@ class E2AccountingTests(unittest.TestCase):
                     analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
                                              producer_validation=pilot)
 
+    def test_saturated_pilot_validates_producer_only_with_complete_accounting(self):
+        rows, manifest, raw = self.concurrent_formal_fixture()
+        pilot = self.paced_pilot_report(rows[0])
+        pilot["nonformalReasons"] += ["run summary reports incomplete workload",
+                                      "seed 1: failed, saturated or incomplete lots"]
+        pilot["saturationAccountingComplete"] = True
+        result = analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                          producer_validation=pilot)
+        self.assertTrue(result["formalComplete"])
+        pilot["saturationAccountingComplete"] = False
+        with self.assertRaisesRegex(ValueError, "producer validation"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                     producer_validation=pilot)
+
+    def test_saturated_pilot_report_accounts_saturation(self):
+        rows, manifest, raw = self.concurrent_formal_fixture()
+        lot = next(row for row in rows if row.get("kind") == "lot")
+        lot.update(status="failed", failureStage="queue_saturated", error="full")
+        terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
+        terminal.update(status="partial", anchoredLots=449, anchoredEvents=449 * 64,
+                        provedLots=449, provedEvents=449 * 64, queuedLots=449,
+                        receivedLots=449, saturatedLots=1)
+        rows[-1]["status"] = "partial"
+        result = analyzer.analyze_records(rows, policy_manifest=manifest,
+                                          policy_manifest_bytes=raw, allow_partial=True)
+        self.assertIn(analyzer.CONCURRENT_REASON, result["nonformalReasons"])
+        self.assertTrue(result["saturationAccountingComplete"])
+
     def test_producer_validation_cannot_hide_other_formal_gaps(self):
         rows, manifest, raw = self.concurrent_formal_fixture()
         pilot = self.paced_pilot_report(rows[0])

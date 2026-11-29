@@ -16,6 +16,13 @@ WORKLOAD_REASON = "formal workload requires 480 events/min, 60 minutes and exact
 CONCURRENT_REASON = "concurrent producer is not yet validated for formal E2"
 
 
+# A one-minute pilot validates the producer (pacing, Fabric commit and readback), not prover capacity.
+# Prover-side queue saturation is accepted only when the analyzer proved complete saturation accounting.
+def pilot_saturation_reason(reason):
+    return reason == "run summary reports incomplete workload" or bool(
+        re.fullmatch(r"seed \d+: failed, saturated or incomplete lots", reason))
+
+
 def validate_producer_pilot(pilot, run):
     """Accept a reviewed same-source paced GPU pilot as real-system producer validation."""
     if not isinstance(pilot, dict):
@@ -31,9 +38,13 @@ def validate_producer_pilot(pilot, run):
     for key in ("sourceRevision", "computeHost", "producerMode", "pacingMaxLagMs", "sp1SdkVersion"):
         if prior.get(key) != run.get(key):
             raise ValueError(f"producer validation pilot {key} differs from the run")
+    reasons = set(pilot.get("nonformalReasons") or [])
     if (pilot.get("formalComplete") is not False or pilot.get("evidenceClass") != "nonformal-partial"
-            or sorted(pilot.get("nonformalReasons") or []) != sorted([CONCURRENT_REASON, WORKLOAD_REASON])):
+            or not {CONCURRENT_REASON, WORKLOAD_REASON} <= reasons
+            or not all(pilot_saturation_reason(r) for r in reasons - {CONCURRENT_REASON, WORKLOAD_REASON})):
         raise ValueError("producer validation pilot has nonformal reasons beyond its pilot workload")
+    if reasons - {CONCURRENT_REASON, WORKLOAD_REASON} and pilot.get("saturationAccountingComplete") is not True:
+        raise ValueError("producer validation pilot saturated without complete prover-side accounting")
     if (pilot.get("aggregate") or {}).get("anchoredLots", 0) < 1:
         raise ValueError("producer validation pilot anchored no lot")
     pacing = [seed.get("pacing") for seed in (pilot.get("perSeed") or {}).values()]
@@ -362,7 +373,8 @@ def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None
         f"seed {seed}: failed, saturated or incomplete lots" for seed in expected
     }
     saturation_accounting_complete = (
-        not local_smoke and bool(reasons) and set(reasons) <= saturation_reasons
+        not local_smoke and bool(set(reasons) - {CONCURRENT_REASON, WORKLOAD_REASON})
+        and set(reasons) - {CONCURRENT_REASON, WORKLOAD_REASON} <= saturation_reasons
         and len(summaries) == 1 and summaries[0].get("status") == "partial"
         and sum(row.get("failureStage") == "queue_saturated" for group in lots.values() for row in group) > 0
         and all(

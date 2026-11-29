@@ -239,6 +239,15 @@ class Handoff(unittest.TestCase):
             c.update(gate=str(gate), pilot_report=str(pilot), pilot_reviewed=True, pacing_max_lag_ms=1000)
             pilot.write_text(json.dumps(record))
             validate_inputs(c, 'e2', 'a'*40)
+            record['nonformalReasons'] += ['run summary reports incomplete workload',
+                                           'seed 1: failed, saturated or incomplete lots']
+            pilot.write_text(json.dumps(record))
+            with self.assertRaises(ValueError):
+                validate_inputs(c, 'e2', 'a'*40)
+            record['saturationAccountingComplete'] = True
+            pilot.write_text(json.dumps(record))
+            validate_inputs(c, 'e2', 'a'*40)
+            del record['nonformalReasons'][2:]
             record['nonformalReasons'].append('seed 1: actual offer pacing trace missing')
             pilot.write_text(json.dumps(record))
             with self.assertRaises(ValueError):
