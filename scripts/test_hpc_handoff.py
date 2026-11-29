@@ -189,7 +189,7 @@ class Handoff(unittest.TestCase):
             hpc_jobs.render(self.config(), "e4", "/tmp/handoff", "a" * 40)
 
     def test_cpu_or_unreviewed_pilot_cannot_unlock_formal_cuda_e2(self):
-        from hpc_run import validate_inputs
+        from hpc_run import PILOT_REASONS, validate_inputs
         with tempfile.TemporaryDirectory() as tmp:
             c = self.config()
             gate = Path(tmp) / 'gate.json'
@@ -199,21 +199,29 @@ class Handoff(unittest.TestCase):
                 tamperedAggregateValuesRejected=True)))
             pilot = Path(tmp) / 'pilot.json'
             record = dict(protocolVersion=2, run=dict(sourceRevision='a'*40, computeHost='gpu-node',
-                prover='cpu', mode='accelerated-pilot', seeds=1, durationMin=1, lambdaEventsPerMin=480,
-                sourceDirty=False), aggregate=dict(anchoredLots=1))
+                prover='cpu', mode='poisson-paced', seeds=1, durationMin=1, lambdaEventsPerMin=480,
+                sourceDirty=False, pacingMaxLagMs=1000, producerMode='bounded-concurrent-v1'),
+                formalComplete=False, evidenceClass='nonformal-partial', nonformalReasons=list(PILOT_REASONS),
+                aggregate=dict(anchoredLots=1))
             pilot.write_text(json.dumps(record))
-            c.update(gate=str(gate), pilot_report=str(pilot), pilot_reviewed=True)
+            c.update(gate=str(gate), pilot_report=str(pilot), pilot_reviewed=True, pacing_max_lag_ms=1000)
             with self.assertRaises(ValueError):
                 validate_inputs(c, 'e2', 'a'*40)
             record['run']['prover'] = 'cuda'
             pilot.write_text(json.dumps(record))
             validate_inputs(c, 'e2', 'a'*40)
+            record['run']['mode'] = 'accelerated-pilot'
+            pilot.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, 'paced'):
+                validate_inputs(c, 'e2', 'a'*40)
+            record['run']['mode'] = 'poisson-paced'
+            pilot.write_text(json.dumps(record))
             c['pilot_reviewed'] = False
             with self.assertRaises(ValueError):
                 validate_inputs(c, 'e2', 'a'*40)
 
     def test_paced_pilot_must_have_complete_verified_timing(self):
-        from hpc_run import validate_inputs
+        from hpc_run import PILOT_REASONS, validate_inputs
         with tempfile.TemporaryDirectory() as tmp:
             c = self.config()
             gate = Path(tmp) / 'gate.json'
@@ -223,9 +231,10 @@ class Handoff(unittest.TestCase):
                 tamperedAggregateValuesRejected=True)))
             pilot = Path(tmp) / 'pilot.json'
             record = dict(protocolVersion=2, formalComplete=False, evidenceClass='nonformal-partial',
-                nonformalReasons=['formal workload requires 480 events/min, 60 minutes and exactly 30 seeds'],
+                nonformalReasons=list(PILOT_REASONS),
                 run=dict(sourceRevision='a'*40, computeHost='gpu-node', prover='cuda', sourceDirty=False,
-                         mode='poisson-paced', seeds=1, durationMin=1, lambdaEventsPerMin=480, pacingMaxLagMs=1000),
+                         mode='poisson-paced', seeds=1, durationMin=1, lambdaEventsPerMin=480, pacingMaxLagMs=1000,
+                         producerMode='bounded-concurrent-v1'),
                 aggregate=dict(anchoredLots=1))
             c.update(gate=str(gate), pilot_report=str(pilot), pilot_reviewed=True, pacing_max_lag_ms=1000)
             pilot.write_text(json.dumps(record))

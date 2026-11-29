@@ -251,6 +251,60 @@ class E2AccountingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "producer mode"):
             analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw, allow_partial=True)
 
+    def concurrent_formal_fixture(self):
+        rows, manifest, _ = complete_pacing_fixture()
+        rows[0]["producerMode"] = manifest["producerMode"] = "bounded-concurrent-v1"
+        raw = json.dumps(manifest).encode()
+        rows[0]["registry_manifest_sha256"] = hashlib.sha256(raw).hexdigest()
+        return rows, manifest, raw
+
+    def paced_pilot_report(self, run):
+        header = dict(run, runId=7, durationMin=1, seeds=1)
+        return {"formalComplete": False, "evidenceClass": "nonformal-partial",
+                "nonformalReasons": [analyzer.CONCURRENT_REASON, analyzer.WORKLOAD_REASON],
+                "run": header, "aggregate": {"anchoredLots": 3},
+                "perSeed": {"1": {"pacing": {"offers": 480, "maxOfferLagMs": 40, "earlyOffers": 0}}}}
+
+    def test_reviewed_paced_pilot_validates_concurrent_producer(self):
+        rows, manifest, raw = self.concurrent_formal_fixture()
+        pilot = self.paced_pilot_report(rows[0])
+        result = analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                          producer_validation=pilot)
+        self.assertTrue(result["formalComplete"])
+        self.assertEqual(result["producerValidation"]["pilotRunId"], 7)
+        self.assertEqual(result["producerValidation"]["pilotMaxOfferLagMs"], 40)
+
+    def test_producer_validation_rejects_unsuitable_pilots(self):
+        rows, manifest, raw = self.concurrent_formal_fixture()
+        mutations = [
+            lambda p: p["run"].update(sourceRevision="c" * 40),
+            lambda p: p["run"].update(computeHost="other"),
+            lambda p: p["run"].update(mode="accelerated-pilot"),
+            lambda p: p["run"].update(prover="cpu"),
+            lambda p: p["run"].update(pacingMaxLagMs=2000),
+            lambda p: p["nonformalReasons"].append("seed 1: actual offer pacing exceeds its declared limit"),
+            lambda p: p["aggregate"].update(anchoredLots=0),
+            lambda p: p["perSeed"]["1"]["pacing"].update(maxOfferLagMs=1001),
+            lambda p: p["perSeed"]["1"]["pacing"].update(earlyOffers=1),
+            lambda p: p.update(formalComplete=True),
+        ]
+        for index, mutate in enumerate(mutations):
+            with self.subTest(index=index):
+                pilot = self.paced_pilot_report(rows[0])
+                mutate(pilot)
+                with self.assertRaisesRegex(ValueError, "producer validation"):
+                    analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                             producer_validation=pilot)
+
+    def test_producer_validation_cannot_hide_other_formal_gaps(self):
+        rows, manifest, raw = self.concurrent_formal_fixture()
+        pilot = self.paced_pilot_report(rows[0])
+        terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
+        terminal["offeredTimingMs"] = [[o, due, max(actual, 1500)] for o, due, actual in terminal["offeredTimingMs"]]
+        with self.assertRaisesRegex(ValueError, "pacing"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                     producer_validation=pilot)
+
     def test_late_offer_within_horizon_cannot_be_formal(self):
         rows, manifest, raw = complete_pacing_fixture()
         terminal = next(row for row in rows if row.get("kind") == "seed_terminal")

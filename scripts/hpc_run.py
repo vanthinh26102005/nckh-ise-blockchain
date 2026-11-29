@@ -16,6 +16,8 @@ from e4_plan import PHASES, generate_rows
 from e4_preflight import mode_order, validate_preflight
 
 REPO = Path(__file__).resolve().parents[1]
+PILOT_REASONS = ('concurrent producer is not yet validated for formal E2',
+                 'formal workload requires 480 events/min, 60 minutes and exactly 30 seeds')
 BIN = str(Path(os.environ.get('CARGO_TARGET_DIR', 'crates/sp1-e2e/target')) / 'release') + '/'
 
 
@@ -84,15 +86,15 @@ def validate_inputs(c, phase, revision):
                        and run.get('pacingMaxLagMs') == c['pacing_max_lag_ms']
                        and value.get('formalComplete') is False
                        and value.get('evidenceClass') == 'nonformal-partial'
-                       and value.get('nonformalReasons') == [
-                           'formal workload requires 480 events/min, 60 minutes and exactly 30 seeds'])
+                       and run.get('producerMode') == 'bounded-concurrent-v1'
+                       and sorted(value.get('nonformalReasons') or []) == sorted(PILOT_REASONS))
         if (c.get('pilot_reviewed') is not True or value.get('run', {}).get('sourceRevision') != revision
                 or value.get('run', {}).get('computeHost') != c['compute_host']
                 or run.get('prover') != 'cuda' or run.get('sourceDirty') is not False
-                or (run.get('mode') != 'accelerated-pilot' and not paced_pilot) or run.get('durationMin') != 1
+                or not paced_pilot or run.get('durationMin') != 1
                 or run.get('seeds') != 1 or run.get('lambdaEventsPerMin') != 480
                 or value.get('aggregate', {}).get('anchoredLots', 0) < 1):
-            raise ValueError('review a real same-source/host GPU pilot before the formal E2 job')
+            raise ValueError('review a real same-source/host paced GPU pilot (validates the concurrent producer) before the formal E2 job')
     for key, digest in c.get('input_sha256', {}).items():
         if hashlib.sha256(Path(c[key]).read_bytes()).hexdigest() != digest:
             raise ValueError(f'{key} changed after job generation; regenerate and review')
@@ -199,7 +201,8 @@ def plan(c, phase, out, revision):
                         + (['--accelerated'] if phase == 'e2-pilot' else [])),
                    step(['python3', 'scripts/e2_real_analyze.py', '--raw', out / 'e2-raw.jsonl',
                          '--policy-manifest', policy, '--out', out / 'e2-analysis.json', '--expected-seeds', seeds]
-                        + (['--allow-partial'] if phase != 'e2' else []))]
+                        + (['--allow-partial'] if phase != 'e2' else [])
+                        + (['--producer-validation', c['pilot_report']] if phase == 'e2' and c.get('pilot_report') else []))]
     elif phase == 'e3':
         seed, mode = c.get('e3_seed'), c.get('e3_mode')
         if type(seed) is not int or not 0 <= seed < 30 or mode not in mode_order(seed):

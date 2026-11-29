@@ -12,6 +12,39 @@ from e2_preflight import validate_record as validate_preflight_record
 
 REPO = Path(__file__).resolve().parents[1]
 HEX32 = re.compile(r"0x[0-9a-fA-F]{64}$")
+WORKLOAD_REASON = "formal workload requires 480 events/min, 60 minutes and exactly 30 seeds"
+CONCURRENT_REASON = "concurrent producer is not yet validated for formal E2"
+
+
+def validate_producer_pilot(pilot, run):
+    """Accept a reviewed same-source paced GPU pilot as real-system producer validation."""
+    if not isinstance(pilot, dict):
+        raise ValueError("producer validation pilot report must be a JSON object")
+    prior = pilot.get("run")
+    if not isinstance(prior, dict):
+        raise ValueError("producer validation pilot report has no run header")
+    expected = {"producerMode": "bounded-concurrent-v1", "mode": "poisson-paced", "prover": "cuda",
+                "validationKind": "formal", "sourceDirty": False, "lambdaEventsPerMin": 480,
+                "durationMin": 1, "seeds": 1}
+    if any(prior.get(key) != value for key, value in expected.items()):
+        raise ValueError("producer validation requires a clean paced one-minute CUDA concurrent-producer pilot")
+    for key in ("sourceRevision", "computeHost", "producerMode", "pacingMaxLagMs", "sp1SdkVersion"):
+        if prior.get(key) != run.get(key):
+            raise ValueError(f"producer validation pilot {key} differs from the run")
+    if (pilot.get("formalComplete") is not False or pilot.get("evidenceClass") != "nonformal-partial"
+            or sorted(pilot.get("nonformalReasons") or []) != sorted([CONCURRENT_REASON, WORKLOAD_REASON])):
+        raise ValueError("producer validation pilot has nonformal reasons beyond its pilot workload")
+    if (pilot.get("aggregate") or {}).get("anchoredLots", 0) < 1:
+        raise ValueError("producer validation pilot anchored no lot")
+    pacing = [seed.get("pacing") for seed in (pilot.get("perSeed") or {}).values()]
+    limit = run.get("pacingMaxLagMs")
+    if (len(pacing) != 1 or not isinstance(pacing[0], dict) or pacing[0].get("earlyOffers") != 0
+            or type(pacing[0].get("maxOfferLagMs")) is not int or type(limit) is not int
+            or not 0 <= pacing[0]["maxOfferLagMs"] <= limit):
+        raise ValueError("producer validation pilot did not meet its declared pacing limit")
+    encoded = json.dumps(pilot, separators=(",", ":"), sort_keys=True).encode()
+    return {"pilotRunId": prior.get("runId"), "pilotReportSHA256": hashlib.sha256(encoded).hexdigest(),
+            "pilotMaxOfferLagMs": pacing[0]["maxOfferLagMs"]}
 
 
 def percentile(values, percentage):
@@ -63,7 +96,7 @@ def seed_confidence_intervals(per_seed):
 
 
 def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None,
-                    expected_seeds=30, allow_partial=False):
+                    expected_seeds=30, allow_partial=False, producer_validation=None):
     runs = [row for row in records if row.get("kind") == "run"]
     if len(runs) != 1 or not records or records[0].get("kind") != "run":
         raise ValueError("exactly one leading run record is required")
@@ -98,8 +131,13 @@ def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None
     producer_mode = run.get("producerMode")
     if producer_mode not in (None, "bounded-concurrent-v1"):
         raise ValueError("unknown producer mode")
-    if producer_mode == "bounded-concurrent-v1":
-        reasons.append("concurrent producer is not yet validated for formal E2")
+    producer_validated = None
+    if producer_validation is not None:
+        if local_smoke or producer_mode != "bounded-concurrent-v1":
+            raise ValueError("producer validation applies only to formal concurrent-producer runs")
+        producer_validated = validate_producer_pilot(producer_validation, run)
+    elif producer_mode == "bounded-concurrent-v1":
+        reasons.append(CONCURRENT_REASON)
     pacing_limit = run.get("pacingMaxLagMs")
     if not local_smoke and run.get("mode") == "poisson-paced":
         if (type(pacing_limit) is not int or pacing_limit < 0
@@ -107,7 +145,7 @@ def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None
                 or policy_manifest is None or policy_manifest.get("pacingMaxLagMs") != pacing_limit):
             reasons.append("pacing lag limit missing or differs from trusted manifest")
     if run["lambdaEventsPerMin"] != 480 or run["durationMin"] != 60 or seeds != 30 or seeds != expected_seeds:
-        reasons.append("formal workload requires 480 events/min, 60 minutes and exactly 30 seeds")
+        reasons.append(WORKLOAD_REASON)
     if not re.fullmatch(r"[0-9a-f]{40}", str(run.get("sourceRevision", ""))) or run.get("sourceDirty") is not False:
         reasons.append("source revision is missing or checkout is dirty/unreported")
     preflight=run.get("preflight")
@@ -343,7 +381,7 @@ def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None
         raise ValueError("not formal E2 evidence: " + "; ".join(reasons[:4]) + "; use --allow-partial for an explicitly nonformal report")
     all_rows = [row for group in lots.values() for row in group]
     local_exempt = {"local-smoke cannot be formal evidence", "accelerated/pilot pacing",
-                    "formal workload requires 480 events/min, 60 minutes and exactly 30 seeds"}
+                    WORKLOAD_REASON}
     local_complete = local_smoke and not any(reason not in local_exempt for reason in reasons)
     return {
         "experiment": "E2 real Fabric acknowledgement to Anvil receipt", "protocolVersion": 2,
@@ -351,7 +389,7 @@ def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None
         "saturationAccountingComplete": saturation_accounting_complete,
         "localComplete": local_complete,
         "evidenceClass": ("local-smoke" if local_complete else "local-smoke-incomplete") if local_smoke else ("nonformal-partial" if reasons else "formal"),
-        "nonformalReasons": reasons, "run": run,
+        "nonformalReasons": reasons, "run": run, "producerValidation": producer_validated,
         "aggregate": summarize(all_rows,
             sum(row["scheduledLots"] for row in per_seed.values()) if all(row["scheduledLots"] is not None for row in per_seed.values()) else None,
             sum(row["scheduledEvents"] for row in per_seed.values()) if all(row["scheduledEvents"] is not None for row in per_seed.values()) else None),
@@ -368,6 +406,8 @@ def main():
     parser.add_argument("--policy-manifest", type=Path)
     parser.add_argument("--expected-seeds", type=int, default=30)
     parser.add_argument("--allow-partial", action="store_true")
+    parser.add_argument("--producer-validation", type=Path,
+                        help="Reviewed same-source paced GPU pilot report validating the concurrent producer")
     parser.add_argument("--allow-accelerated", action="store_true", help="Compatibility alias for explicit nonformal pilot analysis")
     args = parser.parse_args()
     if args.out.resolve().is_relative_to(REPO) or args.out.exists():
@@ -377,7 +417,9 @@ def main():
         records = [json.loads(line) for line in args.raw.read_text().splitlines() if line.strip()]
         result = analyze_records(records, policy_manifest=json.loads(raw_manifest) if raw_manifest else None,
                                  policy_manifest_bytes=raw_manifest, expected_seeds=args.expected_seeds,
-                                 allow_partial=args.allow_partial or args.allow_accelerated)
+                                 allow_partial=args.allow_partial or args.allow_accelerated,
+                                 producer_validation=json.loads(args.producer_validation.read_text())
+                                 if args.producer_validation else None)
     except (ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     args.out.parent.mkdir(parents=True, exist_ok=True)
