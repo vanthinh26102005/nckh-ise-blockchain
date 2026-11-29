@@ -23,6 +23,9 @@ PEER_PORTS = (17051, 19051)
 CC_PORTS = (17052, 19052)
 CHANNEL = "e2channel"
 POLICY = "AND('Org1MSP.peer','Org2MSP.peer')"
+# Reserved smoke-commit id, disjoint from every workload id (E3 seed 0 starts at event 0) and from the
+# E3 chaincode warmup id 2**63 - 1, so the startup check never pre-occupies a measured event.
+SMOKE_EVENT_ID = 2**63 - 2
 
 
 def require_allocation():
@@ -273,12 +276,12 @@ class Diagnostic:
         self.stage = "real-commit-readback"
         event = bytearray(86)
         event[0] = 1
-        event[1:9] = (9).to_bytes(8, "big")
+        event[1:9] = SMOKE_EVENT_ID.to_bytes(8, "big")
         digest = hashlib.sha256(event).hexdigest()
         payload = dict(canonicalEvent=base64.b64encode(event).decode(), digest=digest)
         created = http_json("http://127.0.0.1:18080/events", payload)
-        readback = http_json("http://127.0.0.1:18080/events/9")
-        if created != readback or readback != payload | {"eventId": "9"}:
+        readback = http_json(f"http://127.0.0.1:18080/events/{SMOKE_EVENT_ID}")
+        if created != readback or readback != payload | {"eventId": str(SMOKE_EVENT_ID)}:
             raise RuntimeError("Gateway committed event differs from readback")
         try:
             http_json("http://127.0.0.1:18080/events", payload)
@@ -291,7 +294,7 @@ class Diagnostic:
         peer_records, ledger_info = [], []
         for org in (1, 2):
             record = json.loads(self.peer(org, "chaincode", "query", "-C", CHANNEL, "-n", "e2epcis",
-                                         "-c", json.dumps({"Args": ["ReadEvent", "9"]})))
+                                         "-c", json.dumps({"Args": ["ReadEvent", str(SMOKE_EVENT_ID)]})))
             if record != readback:
                 raise RuntimeError(f"peer{org} ledger readback mismatch")
             peer_records.append(record)
