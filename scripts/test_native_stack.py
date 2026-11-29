@@ -14,6 +14,15 @@ import native_stack
 
 
 class NativeStackTests(unittest.TestCase):
+    def test_smoke_event_id_never_collides_with_measured_or_warmup_events(self):
+        # E3 cells use seed * 200_000 + n (seed 0 starts at event 0); E4 seeds are large but < 2**32.
+        import e3_local_warmup
+        smoke = native_stack.SMOKE_EVENT_ID
+        self.assertNotEqual(smoke, e3_local_warmup.EVENT_ID)
+        self.assertLess(smoke, 2**63)
+        self.assertGreater(smoke, (2**32) * 200_000 + 10**7)
+        self.assertNotIn('"9"', Path(native_stack.__file__).read_text())
+
     def test_config_keeps_three_distinct_raft_endpoints(self):
         root = Path(__file__).resolve().parents[1]
         text = native_stack.configtx(root / "infra/fabric/raft/configtx.yaml", Path("/private/run"))
