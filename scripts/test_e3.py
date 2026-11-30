@@ -235,5 +235,120 @@ class E3AnalysisTests(unittest.TestCase):
             checked()
 
 
+def amended_matrix(n_seeds=10):
+    """Policy-v2 matrix where proof modes saturate the prover inside the paced hour."""
+    trace = [[i // 64, i % 64, i * 3_599_000 // 28_799, i * 3_599_000 // 28_799] for i in range(28_800)]
+    schedule_sha = hashlib.sha256(json.dumps([row[:3] for row in trace], separators=(',', ':')).encode()).hexdigest()
+    shape = {"proposed": ("saturated", 30, 240), "vecro-adapted": ("saturated", 27, 200),
+             "hash-on-chain": ("ok", 60, 450), "fabric-only": ("ok", 60, 450)}
+    policies = [{"certificateRoot": "0x" + "11" * 32, "polygonCommitment": "0x" + "22" * 32}]
+    records = []
+    for seed in range(n_seeds):
+        for index, mode in enumerate(MODES):
+            status, epochs, lots = shape[mode]
+            count = 0 if mode == "fabric-only" else epochs if mode == "proposed" else lots
+            kind = "EpochAggregated" if mode == "proposed" else "TokenMinted" if mode == "vecro-adapted" else "hash"
+            per_tx = (lots * 64 // epochs, lots // epochs) if mode == "proposed" else (64, 1)
+            measured = {"status": status, "epochs_completed": epochs, "queue_drained": status == "ok",
+                        "offered_events": 28800, "committed_events": lots * 64,
+                        "offered_shipments": 450, "committed_shipments": lots,
+                        "elapsed_s": (10_800 if status == "saturated" else 3600) + index * 10 + seed,
+                        "offerTimingMs": trace,
+                        "audit_samples": [100 + index + seed] * lots, "gas_samples": [1000] * count,
+                        "calldata_samples": [320] * count,
+                        "leaf_samples": [38_000 + seed] * (epochs * 8) if status == "saturated" else [],
+                        "aggregate_samples": [101_000] * epochs if status == "saturated" else [],
+                        "protocolVersion": 2, "verificationKind": "sp1-groth16",
+                        "sourceRevision": "b" * 40, "registryManifestSHA256": "a" * 64,
+                        "workload_digest": f"{seed:064x}",
+                        "transactions": [receipt(kind, i, per_tx[0], per_tx[1], seed * 4 + index) for i in range(count)]}
+            order = mode_order(seed).index(mode)
+            records.append({"protocolVersion": 2, "registry_manifest_sha256": "a" * 64, "acceptedPolicies": policies,
+                            "hardware": {"hostname": "fixture", "cpu_model": "fixture", "cpu_logical": 2, "ram_bytes": 1000,
+                                         "gpu_model_driver": "fixture", "cuda_toolkit": "fixture", "os": "fixture"},
+                            "ledgerIsolation": {"protocolVersion": 2, "freshLedger": True, "sourceRevision": "b" * 40,
+                                                "seed": seed, "mode": mode, "computeHost": "fixture", "order": order,
+                                                "namespace": f"seed-{seed}-{mode}", "runtimePath": f"/tmp/seed-{seed}-{mode}"},
+                            "software": {"sp1_version": "fixture", "fabric_images": {"peer": "fixture"}, "anvil_version": "fixture"},
+                            "mode_order": mode_order(seed), "mode_order_index": order, "mode": mode, "seed": seed, "np": 125,
+                            "startUnixNs": 1_000_000 + seed * 1_000 + order * 100,
+                            "endUnixNs": 1_000_050 + seed * 1_000 + order * 100,
+                            "lambda_events_per_min": 480, "duration_min": 60, "shipment": 64, "epochs_target": 60,
+                            "git_commit": "b" * 40, "gate_transaction_hash": "0x1", "prover": "cuda",
+                            "trustedWorkload": {"seed": seed, "np": 125, "shipment": 64, "epoch_s": 60, "epochs": 60,
+                                                "offeredEvents": 28800, "offeredShipments": 450, "digest": f"0x{seed:064x}",
+                                                "scheduleSha256": schedule_sha, "pacingMaxLagMs": 125},
+                            "measurement": measured})
+    catalog = json.dumps({'protocolVersion': 2, 'sourceRevision': 'b' * 40, 'acceptedPolicies': policies,
+                          'workloads': [records[seed * 4]['trustedWorkload'] for seed in range(n_seeds)]}).encode()
+    digest = hashlib.sha256(catalog).hexdigest()
+    for record in records:
+        record['registry_manifest_sha256'] = record['measurement']['registryManifestSHA256'] = digest
+    return records, catalog
+
+
+class E3AmendedProtocolTests(unittest.TestCase):
+    def setUp(self):
+        self.records, self.catalog = amended_matrix()
+
+    def analyze(self, **kwargs):
+        return analyze(self.records, policy_manifest_bytes=self.catalog, protocol="amended-10seed", **kwargs)
+
+    def test_saturated_cells_enter_amended_formal_summary_with_paired_tests(self):
+        with self.assertRaisesRegex(ValueError, 'seeds|seed outside'):
+            analyze(self.records, policy_manifest_bytes=self.catalog)
+        result = self.analyze()
+        self.assertTrue(result["formal"])
+        self.assertEqual(result["protocol"], "amended-10seed")
+        self.assertTrue(result["protocolAmendment"]["saturatedCellsIncluded"])
+        proposed = result["modes"]["proposed"]
+        self.assertEqual((proposed["n_ok"], proposed["n_saturated"]), (0, 10))
+        self.assertAlmostEqual(proposed["metrics"]["completion_fraction"]["mean"], 240 / 450)
+        self.assertAlmostEqual(proposed["metrics"]["gas_per_shipment"]["mean"], 30 * 1000 / 240)
+        self.assertIsNone(result["modes"]["fabric-only"]["metrics"]["gas_per_shipment"])
+        self.assertIsNone(result["modes"]["hash-on-chain"]["metrics"]["prover_service_s_per_shipment"])
+        tests = {(row["metric"], row["left"], row["right"]): row for row in result["paired_tests"]}
+        family = len(tests)
+        # throughput + completion over 6 pairs, gas + calldata over 3 L1 pairs, proving over the 1 proof pair
+        self.assertEqual(family, 6 + 6 + 3 + 3 + 1)
+        self.assertTrue(all(row["n"] == 10 and row["bonferroni_family"] == family for row in tests.values()))
+        completion = tests[("completion_fraction", "hash-on-chain", "proposed")]
+        self.assertTrue(completion["significant_0_05"])
+        self.assertEqual(completion["cliffs_delta"], 1.0)
+
+    def test_amended_mode_still_rejects_tampered_or_incomplete_saturated_cells(self):
+        proposed = next(r for r in self.records if r["mode"] == "proposed" and r["seed"] == 3)["measurement"]
+        proposed["queue_drained"] = True
+        with self.assertRaisesRegex(ValueError, 'undrained backlog'):
+            self.analyze()
+        proposed["queue_drained"] = False
+        proposed["transactions"].pop()
+        with self.assertRaisesRegex(ValueError, 'receipt per epoch|gas/calldata'):
+            self.analyze()
+        self.records, self.catalog = amended_matrix()
+        proposed = next(r for r in self.records if r["mode"] == "proposed" and r["seed"] == 3)["measurement"]
+        proposed["audit_samples"].pop()
+        with self.assertRaisesRegex(ValueError, 'shipment/audit'):
+            self.analyze()
+        self.records, self.catalog = amended_matrix()
+        proposed = next(r for r in self.records if r["mode"] == "proposed" and r["seed"] == 3)["measurement"]
+        proposed.pop("offerTimingMs")
+        with self.assertRaisesRegex(ValueError, 'offer trace'):
+            self.analyze()
+        self.records, self.catalog = amended_matrix()
+        self.records[0]["measurement"].update(status="censored")
+        with self.assertRaisesRegex(ValueError, 'measured paired seeds'):
+            self.analyze()
+        self.records, self.catalog = amended_matrix()
+        self.records.pop()
+        with self.assertRaisesRegex(ValueError, 'measured paired seeds'):
+            self.analyze()
+
+    def test_amended_mode_rejects_seeds_beyond_the_declared_ten(self):
+        records, catalog = amended_matrix(11)
+        with self.assertRaisesRegex(ValueError, 'seed outside 0..9'):
+            analyze(records, policy_manifest_bytes=catalog, protocol="amended-10seed")
+
+
 if __name__ == "__main__":
     unittest.main()

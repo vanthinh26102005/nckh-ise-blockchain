@@ -29,7 +29,7 @@ from pathlib import Path
 from e3_e4_pacing import validate_offer_trace
 from e4_preflight import validate_preflight, validate_receipt, validate_receipt_chain, validate_topology_record
 from e2_preflight import validate_record as validate_runtime_preflight
-from e4_plan import PHASES, generate_rows
+from e4_plan import PHASES, generate_rows, protocol_rows
 
 EPOCHS_TARGET = 4
 
@@ -125,6 +125,12 @@ def validate(records, manifest, cells, require_real, require_single_host, plan_r
              policy_manifest_bytes=None):
     errors = []
     warnings = []
+    amendment = manifest.get("protocolAmendment")
+    amended_seeds = amendment.get("confirmationSeedsPerCell") if isinstance(amendment, dict) else None
+    if amendment is not None and (amended_seeds is None or manifest.get("phase") != "confirmation"
+                                  or manifest.get("seeds_per_cell") != amended_seeds):
+        errors.append("E4 protocol amendment must declare confirmationSeedsPerCell matching seeds_per_cell")
+        amended_seeds = None
 
     executors = {r["executor"] for r in records}
     if require_real and (manifest.get("validationKind", "formal") != "formal"
@@ -179,11 +185,16 @@ def validate(records, manifest, cells, require_real, require_single_host, plan_r
                 errors.append('E4 preflight used a different trusted registry manifest')
         if plan_rows is not None:
             phase = manifest.get("phase")
-            canonical = list(generate_rows({phase: PHASES[phase]})) if phase in PHASES else []
+            try:
+                canonical = protocol_rows(list(generate_rows({phase: PHASES[phase]})), phase, amended_seeds) if phase in PHASES else []
+            except ValueError as error:
+                errors.append(f"invalid E4 protocol amendment: {error}")
+                canonical = []
             canonical_by_id = {row["run_id"]: row for row in canonical}
-            selected = [row for row in plan_rows if row["phase"] == phase]
+            selected = protocol_rows(plan_rows, phase, amended_seeds) if canonical else []
             if len(selected)!=len(canonical_by_id) or {row["run_id"] for row in selected} != set(canonical_by_id):
-                errors.append("E4 formal plan must retain predefined 80 screening / 270 confirmation runs")
+                errors.append("E4 formal plan must retain predefined 80 screening / 270 confirmation runs"
+                              " (or the declared confirmation seed amendment)")
             for row in selected:
                 original = canonical_by_id.get(row["run_id"])
                 if original and any(str(row.get(key)) != str(original[key]) for key in ("np", "shipment", "epoch_s", "seed", "epochs_target")):
@@ -196,7 +207,10 @@ def validate(records, manifest, cells, require_real, require_single_host, plan_r
     if manifest.get("runs_total") != len(records):
         errors.append(f"manifest runs_total={manifest.get('runs_total')} but raw has {len(records)} records")
     if plan_rows is not None:
-        planned = {row["run_id"] for row in plan_rows if row["phase"] == manifest.get("phase")}
+        try:
+            planned = {row["run_id"] for row in protocol_rows(plan_rows, manifest.get("phase"), amended_seeds)}
+        except ValueError:
+            planned = {row["run_id"] for row in plan_rows if row["phase"] == manifest.get("phase")}
         actual = set(run_ids)
         if actual != planned:
             errors.append(f"raw E4 run IDs differ from committed plan: missing={len(planned - actual)}, extra={len(actual - planned)}")
@@ -495,7 +509,10 @@ def write_report(cells, records, manifest, errors, warnings, policy_rows, path, 
     lines = [
         f"# E4 Scalability Report — {manifest.get('phase', '?')} phase",
         "",
-        f"- **Evidence class**: {'formal' if formal else 'nonformal-partial'}",
+        f"- **Evidence class**: {'formal' if formal else 'nonformal-partial'}"
+        + (f" (declared amendment: {manifest['protocolAmendment'].get('confirmationSeedsPerCell')} seeds per confirmation cell"
+           f" instead of {PHASES['confirmation']['seeds_per_cell']}; {manifest['protocolAmendment'].get('reason', '')})"
+           if isinstance(manifest.get('protocolAmendment'), dict) else ""),
         f"- **Executor**: `{manifest.get('executor')}`"
         + ("  ⚠️ mock = harness self-test, NOT E4 evidence" if manifest.get("executor") == "mock" else ""),
         f"- **Grid**: Np={manifest.get('grid', {}).get('np')} × "
@@ -584,8 +601,11 @@ def main():
     errors, warnings = validate(records, manifest, cells, args.require_real, args.require_single_host, plan_rows,
                                 args.allow_partial, args.policy_manifest.read_bytes() if args.policy_manifest else None)
     formal = args.require_real and not args.allow_partial and not errors and not warnings
-    (args.out_dir / "analysis_status.json").write_text(json.dumps({"evidenceClass": "formal" if formal else "nonformal-partial",
-        "fullPlanChecked": plan_rows is not None, "validationErrors": errors, "warnings": warnings}, indent=2) + "\n")
+    amendment = manifest.get("protocolAmendment")
+    evidence = ("formal-amended" if amendment else "formal") if formal else "nonformal-partial"
+    (args.out_dir / "analysis_status.json").write_text(json.dumps({"evidenceClass": evidence,
+        "fullPlanChecked": plan_rows is not None, "protocolAmendment": amendment,
+        "validationErrors": errors, "warnings": warnings}, indent=2) + "\n")
 
     write_summary_csv(cells, args.out_dir / "summary.csv")
     policy_rows = write_policy_tradeoff_csv(cells, args.out_dir / "policy_tradeoff.csv")

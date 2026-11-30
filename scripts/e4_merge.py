@@ -6,12 +6,18 @@ import json
 from pathlib import Path
 
 from e4_analyze import aggregate_cells, validate
+from e4_plan import protocol_rows
 
 REPO = Path(__file__).resolve().parents[1]
 
 
-def merge(plan_rows, shards, phase, *, policy_manifest_bytes=None):
-    expected = {row["run_id"]: row for row in plan_rows if row["phase"] == phase}
+AMENDMENT_REASON = ("deadline-driven reduction declared before analysis; the predefined seeds 0..k-1 "
+                    "of every confirmation cell are kept unchanged")
+
+
+def merge(plan_rows, shards, phase, *, policy_manifest_bytes=None, confirmation_seeds=None):
+    phase_rows = protocol_rows(plan_rows, phase, confirmation_seeds)
+    expected = {row["run_id"]: row for row in phase_rows}
     if not expected:
         raise ValueError("phase is absent from plan")
     records = {}
@@ -41,12 +47,15 @@ def merge(plan_rows, shards, phase, *, policy_manifest_bytes=None):
     missing = set(expected) - set(records)
     if missing:
         raise ValueError(f"E4 phase incomplete: {len(missing)} missing run IDs")
-    ordered = [records[row["run_id"]] for row in plan_rows if row["phase"] == phase]
+    ordered = [records[row["run_id"]] for row in phase_rows]
     template["runs_total"] = len(ordered)
     template["cells_total"] = len({row["cell_id"] for row in ordered})
     template["grid"] = {key: sorted({row[key] for row in ordered})
                         for key in ("np", "shipment", "epoch_s")}
-    template["seeds_per_cell"] = 1 if phase == "screening" else 10
+    template["seeds_per_cell"] = 1 if phase == "screening" else (confirmation_seeds or 10)
+    if confirmation_seeds is not None:
+        template["protocolAmendment"] = {"confirmationSeedsPerCell": confirmation_seeds,
+                                         "originalSeedsPerCell": 10, "reason": AMENDMENT_REASON}
     template["command"] = "scripts/e4_merge.py (complete immutable phase)"
     errors, _ = validate(ordered, template, aggregate_cells(ordered), True, True, plan_rows,
                          policy_manifest_bytes=policy_manifest_bytes)
@@ -63,13 +72,15 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--manifest-out", type=Path, required=True)
     parser.add_argument("--policy-manifest", type=Path, required=True, help="independent trusted workload catalog")
+    parser.add_argument("--confirmation-seeds", type=int, help="declared amendment: keep seed_index < k per confirmation cell")
     args = parser.parse_args()
     if args.out.resolve().is_relative_to(REPO) or args.out.exists() or args.manifest_out.exists():
         parser.error("merged raw must be a new file outside Git; manifest must be new")
     with args.plan.open(newline="") as file:
         plan_rows = list(csv.DictReader(file))
     shards = sorted(args.shard_root.rglob("raw.jsonl"))
-    records, manifest = merge(plan_rows, shards, args.phase, policy_manifest_bytes=args.policy_manifest.read_bytes())
+    records, manifest = merge(plan_rows, shards, args.phase, policy_manifest_bytes=args.policy_manifest.read_bytes(),
+                               confirmation_seeds=args.confirmation_seeds)
     manifest["raw_path"] = str(args.out.resolve())
     manifest["plan_path"] = str(args.plan)
     args.out.parent.mkdir(parents=True, exist_ok=True)
