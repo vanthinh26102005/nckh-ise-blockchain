@@ -35,6 +35,20 @@ PHASES = {
     },
 }
 
+# Declared 2026-11-30 deadline amendment: the confirmation phase keeps all 27 cells
+# but only the first seed_index values of each cell (same derived seeds, same axes).
+AMENDED_CONFIRMATION_SEEDS = 3
+
+
+def protocol_rows(rows, phase, confirmation_seeds=None):
+    """Planned rows for one phase, optionally truncated by a declared seed amendment."""
+    if confirmation_seeds is not None and (phase != "confirmation" or type(confirmation_seeds) is not int
+                                           or not 1 <= confirmation_seeds <= PHASES["confirmation"]["seeds_per_cell"]):
+        raise ValueError("seed amendment applies only to confirmation with 1..10 seeds per cell")
+    return [row for row in rows if row["phase"] == phase
+            and (confirmation_seeds is None or int(row["seed_index"]) < confirmation_seeds)]
+
+
 FIELDS = [
     "phase",
     "cell_id",

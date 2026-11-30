@@ -541,5 +541,63 @@ class TestMerge(unittest.TestCase):
                 e4_merge.merge([row], [raw], "screening")
 
 
+class TestConfirmationSeedAmendment(unittest.TestCase):
+    def _phase(self, plan):
+        trace = [[0, i, i * 10, i * 10] for i in range(16)]
+        digest = hashlib.sha256(json.dumps([row[:3] for row in trace], separators=(',', ':')).encode()).hexdigest()
+        records = []
+        for row in plan:
+            record = _cell_record(row["cell_id"], row["np"], row["shipment"], row["epoch_s"], row["seed"])
+            record.update(phase="confirmation", offered_events=16, committed_events=16, elapsed_s=60,
+                          protocolVersion=2, verificationKind="sp1-groth16", workload_digest="a" * 64,
+                          sourceRevision="b" * 40, offerTimingMs=trace)
+            record["trustedWorkload"] = {"seed": row["seed"], "np": row["np"], "shipment": row["shipment"],
+                                         "epoch_s": row["epoch_s"], "epochs": 4, "offeredEvents": 16, "offeredShipments": 1,
+                                         "digest": "0x" + "a" * 64, "scheduleSha256": digest, "pacingMaxLagMs": 125}
+            record["transactions"] = [receipt(index=i, namespace=row["seed"]) for i in range(4)]
+            record["gas_used"] = {"count": 4, "mean": 1000, "sum": 4000}
+            record["calldata_bytes"] = {"count": 4, "mean": 320, "sum": 1280}
+            records.append(record)
+        preflight = preflight_fixture()
+        manifest = {"phase": "confirmation", "runs_total": len(records), "seeds_per_cell": 3, "e3_gate_passed": True,
+                    "protocolVersion": 2, "verificationKind": "sp1-groth16", "acceptedPolicies": [PAIR],
+                    "preflight_ab": preflight, "hardware": preflight["hardware"], "software": {"git_commit": "b" * 40},
+                    "topology": {"prover": "cuda"}, "trustedWorkloads": [r["trustedWorkload"] for r in records],
+                    "protocolAmendment": {"confirmationSeedsPerCell": 3, "originalSeedsPerCell": 10, "reason": "fixture"}}
+        catalog = json.dumps({'protocolVersion': 2, 'sourceRevision': 'b' * 40, 'acceptedPolicies': [PAIR],
+                              'workloads': manifest['trustedWorkloads']}).encode()
+        manifest['registry_manifest_sha256'] = preflight['registry_manifest_sha256'] = hashlib.sha256(catalog).hexdigest()
+        for record in records:
+            record['registry_manifest_sha256'] = record['registryManifestSHA256'] = manifest['registry_manifest_sha256']
+        return records, manifest, catalog
+
+    def _errors(self, records, manifest, catalog, plan):
+        return e4_analyze.validate(records, manifest, e4_analyze.aggregate_cells(records), True, True, plan,
+                                   policy_manifest_bytes=catalog)[0]
+
+    def test_declared_three_seed_confirmation_passes_and_undeclared_truncation_fails(self):
+        full = [{k: str(v) for k, v in row.items()}
+                for row in e4_plan.generate_rows({"confirmation": e4_plan.PHASES["confirmation"]})]
+        kept = e4_plan.protocol_rows(full, "confirmation", e4_plan.AMENDED_CONFIRMATION_SEEDS)
+        self.assertEqual(len(kept), 27 * 3)
+        self.assertEqual({row["seed_index"] for row in kept}, {"0", "1", "2"})
+        records, manifest, catalog = self._phase([{**row, **{k: int(row[k]) for k in ("np", "shipment", "epoch_s", "seed")}}
+                                                  for row in kept])
+        self.assertEqual(self._errors(records, manifest, catalog, full), [])
+        undeclared = copy.deepcopy(manifest)
+        undeclared.pop("protocolAmendment")
+        self.assertTrue(any("differ from committed plan" in e for e in self._errors(records, undeclared, catalog, full)))
+        mismatched = copy.deepcopy(manifest)
+        mismatched["seeds_per_cell"] = 10
+        self.assertTrue(any("confirmationSeedsPerCell" in e for e in self._errors(records, mismatched, catalog, full)))
+        missing = records[:-1]
+        manifest_missing = dict(manifest, runs_total=len(missing))
+        self.assertTrue(any("differ from committed plan" in e for e in self._errors(missing, manifest_missing, catalog, full)))
+        with self.assertRaises(ValueError):
+            e4_plan.protocol_rows(full, "screening", 3)
+        with self.assertRaises(ValueError):
+            e4_plan.protocol_rows(full, "confirmation", 11)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
