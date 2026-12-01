@@ -216,6 +216,40 @@ class E2AccountingTests(unittest.TestCase):
                                           policy_manifest_bytes=raw, allow_partial=True)
         self.assertFalse(result["saturationAccountingComplete"])
 
+    def test_measured_saturation_protocol_is_formal_only_with_complete_accounting(self):
+        rows, manifest, raw = complete_pacing_fixture()
+        lot = next(row for row in rows if row.get("kind") == "lot")
+        lot.update(status="failed", failureStage="queue_saturated", error="full")
+        terminal = next(row for row in rows if row.get("kind") == "seed_terminal")
+        terminal.update(status="partial", anchoredLots=449, anchoredEvents=449 * 64,
+                        provedLots=449, provedEvents=449 * 64, queuedLots=449,
+                        receivedLots=449, saturatedLots=1)
+        rows[-1]["status"] = "partial"
+        with self.assertRaisesRegex(ValueError, "not formal E2 evidence"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw)
+        result = analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                          protocol="measured-saturation")
+        self.assertTrue(result["formalComplete"])
+        self.assertEqual(result["evidenceClass"], "formal-saturated")
+        self.assertEqual(result["nonformalReasons"], [])
+        self.assertTrue(result["saturationFindings"])
+        self.assertIsNotNone(result["protocolAmendment"])
+        self.assertEqual(result["aggregate"]["saturatedLots"], 1)
+        lot["failureStage"] = "anchor"
+        terminal["saturatedLots"] = 0
+        with self.assertRaisesRegex(ValueError, "not formal E2 evidence"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                     protocol="measured-saturation")
+
+    def test_measured_saturation_protocol_keeps_unsaturated_run_formal(self):
+        rows, manifest, raw = complete_pacing_fixture()
+        result = analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw,
+                                          protocol="measured-saturation")
+        self.assertEqual(result["evidenceClass"], "formal")
+        self.assertIsNone(result["protocolAmendment"])
+        with self.assertRaisesRegex(ValueError, "unknown E2 protocol"):
+            analyzer.analyze_records(rows, policy_manifest=manifest, policy_manifest_bytes=raw, protocol="x")
+
     def test_formal_lot_ids_match_trusted_schedule_ordinals(self):
         rows, manifest, raw = complete_pacing_fixture()
         lot = next(row for row in rows if row.get("kind") == "lot")
