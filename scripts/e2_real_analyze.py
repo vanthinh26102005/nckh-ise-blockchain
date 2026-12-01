@@ -14,6 +14,9 @@ REPO = Path(__file__).resolve().parents[1]
 HEX32 = re.compile(r"0x[0-9a-fA-F]{64}$")
 WORKLOAD_REASON = "formal workload requires 480 events/min, 60 minutes and exactly 30 seeds"
 CONCURRENT_REASON = "concurrent producer is not yet validated for formal E2"
+PROTOCOLS = ("full", "measured-saturation")
+SATURATION_AMENDMENT = ("declared amendment: at the committed 480 events/min the single-GPU prover saturates; "
+                        "queue-saturated lots are measured outcomes when prover-side accounting is complete")
 
 
 # A one-minute pilot validates the producer (pacing, Fabric commit and readback), not prover capacity.
@@ -107,7 +110,9 @@ def seed_confidence_intervals(per_seed):
 
 
 def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None,
-                    expected_seeds=30, allow_partial=False, producer_validation=None):
+                    expected_seeds=30, allow_partial=False, producer_validation=None, protocol="full"):
+    if protocol not in PROTOCOLS:
+        raise ValueError(f"unknown E2 protocol {protocol!r}")
     runs = [row for row in records if row.get("kind") == "run"]
     if len(runs) != 1 or not records or records[0].get("kind") != "run":
         raise ValueError("exactly one leading run record is required")
@@ -389,6 +394,9 @@ def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None
             for seed in expected if seed in terminals
         ) and set(terminals) == expected
     )
+    saturation_findings = []
+    if protocol == "measured-saturation" and saturation_accounting_complete and set(reasons) <= saturation_reasons:
+        saturation_findings, reasons = reasons, []
     if reasons and not allow_partial:
         raise ValueError("not formal E2 evidence: " + "; ".join(reasons[:4]) + "; use --allow-partial for an explicitly nonformal report")
     all_rows = [row for group in lots.values() for row in group]
@@ -400,11 +408,18 @@ def analyze_records(records, *, policy_manifest=None, policy_manifest_bytes=None
         "validationKind": validation_kind, "formalComplete": not reasons,
         "saturationAccountingComplete": saturation_accounting_complete,
         "localComplete": local_complete,
-        "evidenceClass": ("local-smoke" if local_complete else "local-smoke-incomplete") if local_smoke else ("nonformal-partial" if reasons else "formal"),
+        "evidenceClass": ("local-smoke" if local_complete else "local-smoke-incomplete") if local_smoke else (
+            "nonformal-partial" if reasons else "formal-saturated" if saturation_findings else "formal"),
+        "protocol": protocol,
+        "protocolAmendment": SATURATION_AMENDMENT if saturation_findings else None,
+        "saturationFindings": saturation_findings,
         "nonformalReasons": reasons, "run": run, "producerValidation": producer_validated,
         "aggregate": summarize(all_rows,
             sum(row["scheduledLots"] for row in per_seed.values()) if all(row["scheduledLots"] is not None for row in per_seed.values()) else None,
             sum(row["scheduledEvents"] for row in per_seed.values()) if all(row["scheduledEvents"] is not None for row in per_seed.values()) else None),
+        "anchoredLotsPerMin": (sum(len([r for r in group if r.get("status") == "ok"]) for group in lots.values())
+                               / (len(lots) * run["durationMin"])) if lots and isinstance(run.get("durationMin"), (int, float)) and run["durationMin"] > 0 else None,
+        "anchoredLotsPerMinBasis": "anchored lots per seed divided by the declared offer horizon (durationMin), averaged over seeds",
         "perSeed": per_seed, "seedStatisticCI95Ms": seed_confidence_intervals(per_seed),
         "confidenceIntervalMethod": "10000 percentile bootstrap samples of seeds, mean of each per-seed statistic, deterministic seed 2; missing-latency seeds excluded only from latency CI",
         "verificationBoundary": "accounting and trusted manifest metadata; runner verifies SP1/Anvil receipts, analyzer does not re-query the chain",
@@ -418,6 +433,8 @@ def main():
     parser.add_argument("--policy-manifest", type=Path)
     parser.add_argument("--expected-seeds", type=int, default=30)
     parser.add_argument("--allow-partial", action="store_true")
+    parser.add_argument("--protocol", choices=PROTOCOLS, default="full",
+                        help="measured-saturation: declared amendment accepting completely accounted prover saturation")
     parser.add_argument("--producer-validation", type=Path,
                         help="Reviewed same-source paced GPU pilot report validating the concurrent producer")
     parser.add_argument("--allow-accelerated", action="store_true", help="Compatibility alias for explicit nonformal pilot analysis")
@@ -431,7 +448,8 @@ def main():
                                  policy_manifest_bytes=raw_manifest, expected_seeds=args.expected_seeds,
                                  allow_partial=args.allow_partial or args.allow_accelerated,
                                  producer_validation=json.loads(args.producer_validation.read_text())
-                                 if args.producer_validation else None)
+                                 if args.producer_validation else None,
+                                 protocol=args.protocol)
     except (ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     args.out.parent.mkdir(parents=True, exist_ok=True)
